@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/magicprinc/mssqldump/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/magicprinc/mssqldump/actions/workflows/ci.yml)
 [![PowerShell](https://img.shields.io/badge/PowerShell-7.3%2B-5391FE?logo=powershell)](https://github.com/PowerShell/PowerShell)
+[![PowerShell lint](https://img.shields.io/badge/PowerShell%20lint-PSScriptAnalyzer-5391FE)](build.ps1)
+[![Secret scan](https://img.shields.io/badge/Secret%20scan-Gitleaks-5C466F)](.github/workflows/ci.yml)
 [![MIT license](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 **Turn a SQL Server schema into SQL you can review in Git.** Export one UTF-8 file per object, see what changed, and recreate the schema in an empty database with the generated `Install.sql`. Run it from PowerShell without SSMS. Dumps contain schema definitions only.
