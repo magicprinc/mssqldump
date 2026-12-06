@@ -2,6 +2,7 @@
 [CmdletBinding()]
 param(
     [switch]$InstallDependencies,
+    [switch]$Coverage,
     [string]$ModulePath,
     [switch]$Integration,
     [string]$Server,
@@ -111,6 +112,12 @@ $pesterConfig = New-PesterConfiguration
 $pesterConfig.Run.Path = $tests
 $pesterConfig.Run.PassThru = $true
 $pesterConfig.Output.Verbosity = 'Detailed'
+if ($Coverage) {
+    $pesterConfig.CodeCoverage.Enabled = $true
+    $pesterConfig.CodeCoverage.Path = @(Get-ChildItem -LiteralPath $PSScriptRoot -File -Filter '*.ps1' | Where-Object Name -NE 'build.ps1' | Select-Object -ExpandProperty FullName)
+    $pesterConfig.CodeCoverage.OutputFormat = 'JaCoCo'
+    $pesterConfig.CodeCoverage.OutputPath = Join-Path $PSScriptRoot 'coverage.xml'
+}
 $result = Invoke-Pester -Configuration $pesterConfig
 if ($result.Result -ne 'Passed' -or !$result.PassedCount -or
     $result.SkippedCount -or $result.NotRunCount -or $result.InconclusiveCount) {

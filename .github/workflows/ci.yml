@@ -31,7 +31,14 @@ jobs:
 
       - name: Static checks and unit tests
         shell: pwsh
-        run: ./build.ps1 -InstallDependencies
+        run: ./build.ps1 -InstallDependencies -Coverage
+
+      - name: Save coverage report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: coverage
+          path: coverage.xml
+          if-no-files-found: error
 
       - name: SQL Server round trip
         shell: pwsh
@@ -66,3 +73,22 @@ jobs:
               if ($container) { docker rm --force $container }
               Remove-Item Env:MSSQL_SA_PASSWORD
           }
+
+  coverage:
+    if: github.event_name == 'push' && !github.event.repository.fork
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: coverage
+      - uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          use_oidc: true
+          version: v11.3.2
+          files: coverage.xml
+          disable_search: true
+          fail_ci_if_error: true
