@@ -279,6 +279,59 @@ function Assert-MssqlSchemaInput([string]$Sql, $Ast, [string]$Path) {
     }
 }
 
+function Publish-MssqlInstallPackage([string[]]$Paths, $Writes, [Text.Encoding]$Encoding) {
+    $staged = [Collections.Generic.List[object]]::new()
+    $published = $false
+    try {
+        foreach ($path in $Paths) {
+            $directory = [IO.Path]::GetDirectoryName($path)
+            $null = [IO.Directory]::CreateDirectory($directory)
+            $temporary = Join-Path $directory ('.mssqldump-' + [Guid]::NewGuid().ToString('N'))
+            $entry = [pscustomobject]@{
+                Path = $path; Temporary = $temporary; Backup = $temporary + '.bak'
+                Replaced = $false; Created = $false
+            }
+            $staged.Add($entry)
+            [IO.File]::WriteAllText($temporary, $Writes[$path], $Encoding)
+        }
+
+        # Replace in the same directory and keep the previous bytes until the manifest succeeds.
+        foreach ($entry in $staged) {
+            if ([IO.File]::Exists($entry.Path)) {
+                [IO.File]::Replace($entry.Temporary, $entry.Path, $entry.Backup)
+                $entry.Replaced = $true
+            } else {
+                [IO.File]::Move($entry.Temporary, $entry.Path)
+                $entry.Created = $true
+            }
+        }
+        $published = $true
+    } catch {
+        for ($i = $staged.Count - 1; $i -ge 0; $i--) {
+            $entry = $staged[$i]
+            try {
+                if ($entry.Replaced -or [IO.File]::Exists($entry.Backup)) {
+                    [IO.File]::Move($entry.Backup, $entry.Path, $true)
+                } elseif ($entry.Created) {
+                    [IO.File]::Delete($entry.Path)
+                }
+            } catch {
+                Write-Warning "Could not roll back $($entry.Path). Any backup is retained at $($entry.Backup)." -WarningAction Continue
+            }
+        }
+        throw
+    } finally {
+        foreach ($entry in $staged) {
+            $cleanup = @($entry.Temporary)
+            if ($published) { $cleanup += $entry.Backup }
+            foreach ($path in $cleanup) {
+                try { [IO.File]::Delete($path) }
+                catch { Write-Warning "Could not remove temporary file: $path." -WarningAction Continue }
+            }
+        }
+    }
+}
+
 function Write-MssqlInstall {
     [CmdletBinding()]
     param(
@@ -295,7 +348,7 @@ function Write-MssqlInstall {
     $root = (Get-Item -LiteralPath $DumpPath -Force -ErrorAction Stop).FullName
     $enc = [Text.UTF8Encoding]::new($false, $true)
     $parser = [Microsoft.SqlServer.TransactSql.ScriptDom.TSql160Parser]::new($true)
-    $rank = @{schema = 0; type = 10; xmlschema = 10; seq = 10; rule = 10; default = 10; partition = 15; table = 30; udf = 20; view = 40; sp = 50; synonym = 35; trigger = 70; fulltext = 85 }
+    $rank = @{schema = 0; type = 10; xmlschema = 10; seq = 10; rule = 10; default = 10; partition = 15; table = 30; udf = 20; view = 40; sp = 50; synonym = 35; trigger = 70; securitypolicy = 75; fulltext = 85 }
     $lateRank = @{keys = 60; triggers = 70; properties = 80; fulltext = 90 }
     $phaseDirectories = [ordered]@{}
     $legacyLayout = [IO.Directory]::Exists((Join-Path $root '_late'))
@@ -308,17 +361,17 @@ function Write-MssqlInstall {
     $usesOwnName = $false
     $hasMemoryOptimizedDdl = $false
     # Expected folders match the groups created by the exporter.
-    $dirs = @(Get-ChildItem -LiteralPath $root -Directory)
+    $dirs = @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction Stop)
     foreach ($dir in $dirs) {
         if (!$rank.ContainsKey($dir.Name)) { continue }
-        foreach ($f in Get-ChildItem -LiteralPath $dir.FullName -File -Filter '*.sql') {
+        foreach ($f in Get-ChildItem -LiteralPath $dir.FullName -File -Filter '*.sql' -ErrorAction Stop) {
             $rel = [IO.Path]::GetRelativePath($root, $f.FullName)
             $base = $f.BaseName -replace '\.[^.]+$', ''
             $folder = $dir.Name
             $schema = ''
             $short = $base
             # Derive schema and object name from the filename for dependency lookup.
-            if ($folder -in @('type', 'xmlschema', 'seq', 'rule', 'default', 'table', 'udf', 'view', 'sp', 'synonym') -and $base.Contains('.')) {
+            if ($folder -in @('type', 'xmlschema', 'seq', 'rule', 'default', 'table', 'udf', 'view', 'sp', 'synonym', 'securitypolicy') -and $base.Contains('.')) {
                 $schema = $base.Substring(0, $base.IndexOf('.'))
                 $short = $base.Substring($schema.Length + 1)
             }
@@ -333,10 +386,13 @@ function Write-MssqlInstall {
             $existingParts = [ordered]@{}
             foreach ($phase in $phaseDirectories.psbase.Keys) {
                 $part = Join-Path $root (Join-Path $phaseDirectories[$phase] $rel)
-                if ([IO.File]::Exists($part)) {
-                    $existingParts[$phase] = $part
-                    $sql += [char]10 + [IO.File]::ReadAllText($part, $enc)
+                try {
+                    $partSql = [IO.File]::ReadAllText($part, $enc)
+                } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+                    continue
                 }
+                $existingParts[$phase] = $part
+                $sql += [char]10 + $partSql
             }
             $errs = $null
             $ast = Read-MssqlInstallSql -Sql $sql -Parser $parser -Errors ([ref]$errs)
@@ -363,7 +419,7 @@ function Write-MssqlInstall {
                             $kind = $stmt.GetType().Name
                             if ($kind -eq 'CreatePartitionFunctionStatement') { $main.Rank = $rank['partition'] - 1 }
                             $ftPhase = Get-MssqlFullTextPhase $kind
-                            $allowed = '^(Create(Schema|Table|Procedure|Function|View|Trigger|Index|XmlIndex|SpatialIndex|ColumnStoreIndex|Sequence|Rule|Default|Synonym|XmlSchemaCollection|PartitionFunction|PartitionScheme|TypeTable|TypeUddt|TypeUdt)|AlterTable(AddTableElement|ConstraintModification|TriggerModification|AlterColumn)|PredicateSet|AlterAuthorization|Execute)Statement$'
+                            $allowed = '^(Create(Schema|Table|Procedure|Function|View|Trigger|Index|XmlIndex|SpatialIndex|ColumnStoreIndex|Sequence|Rule|Default|Synonym|XmlSchemaCollection|PartitionFunction|PartitionScheme|TypeTable|TypeUddt|TypeUdt|SecurityPolicy)|AlterSecurityPolicy|AlterTable(AddTableElement|ConstraintModification|TriggerModification|AlterColumn)|PredicateSet|AlterAuthorization|Execute)Statement$'
                             if ($kind -notmatch $allowed -and !$ftPhase) {
                                 $main.Issues.Add("Unclassified schema statement: $kind.") | Out-Null
                             }
@@ -470,7 +526,7 @@ function Write-MssqlInstall {
             $parts = $ref.Id
             $leaf = $parts[-1]
             # Exclude pseudo tables, temporary objects and external references from the local graph.
-            if ($leaf -in @('inserted', 'deleted') -or $leaf.StartsWith('#') -or $leaf.StartsWith('@')) { continue }
+            if (($parts.Count -eq 1 -and $leaf -in @('inserted', 'deleted')) -or $leaf.StartsWith('#') -or $leaf.StartsWith('@')) { continue }
             if ($parts.Count -gt 3 -or ($parts.Count -eq 3 -and $parts[0] -ine $SourceDatabase)) {
                 $n.Issues.Add("External prerequisite: $($parts -join '.').") | Out-Null
                 continue
@@ -483,9 +539,15 @@ function Write-MssqlInstall {
             $fileLeaf = ConvertTo-MssqlFileLabel $leaf
             $target = if ($parts.Count -ge 2 -and $parts[-2]) { (ConvertTo-MssqlFileLabel $parts[-2]) + '.' + $fileLeaf }elseif ($n.Schema -and $map.ContainsKey("$($n.Schema).$fileLeaf")) { "$($n.Schema).$fileLeaf" }else { "dbo.$fileLeaf" }
             if (!$map.ContainsKey($target) -and $parts.Count -eq 1 -and $map.ContainsKey($fileLeaf)) { $target = $fileLeaf }
-            if ($target -ieq $n.Key) { continue }
-            if ($map.ContainsKey($target)) {
-                foreach ($d in $map[$target]) { if ($d.Id -ine $n.Id) { $n.Deps.Add($d.Id) | Out-Null } }
+            $candidates = @(if ($map.ContainsKey($target)) { $map[$target] })
+            # A single spelling keeps the usual case-insensitive lookup.
+            if ($candidates.Count -gt 1 -and @($candidates | Where-Object { $_.Key -cne $candidates[0].Key }).Count) {
+                $candidates = @($candidates | Where-Object Key -CEQ $target)
+            }
+            if ($candidates.Count) {
+                foreach ($d in $candidates) {
+                    if ($d.Key -cne $n.Key -and $d.Id -cne $n.Id) { $n.Deps.Add($d.Id) | Out-Null }
+                }
             } elseif ($ref.Required -and !($parts.Count -eq 1 -and $visitor.Aliases -contains $leaf)) {
                 $n.Issues.Add("Unresolved local reference: $target.") | Out-Null
             }
@@ -555,12 +617,6 @@ function Write-MssqlInstall {
                 $n.IncludePath = $abs
             }
         }
-        # Write separated batches before the main file that references them.
-        $phasePrefix = Join-Path $root $(if ($legacyLayout) { '_late\' }else { 'ref_' })
-        foreach ($path in ($writes.Keys | Sort-Object { if ($_.StartsWith($phasePrefix, [StringComparison]::OrdinalIgnoreCase)) { 0 }else { 1 } })) {
-            $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
-            [IO.File]::WriteAllText($path, $writes[$path], $enc)
-        }
         # Run SQLCMD from the Install.sql directory; includes use relative forward-slash paths.
         $afterCommit = [Collections.Generic.List[string]]::new()
         foreach ($n in $ordered) {
@@ -580,8 +636,12 @@ function Write-MssqlInstall {
         $lines.Add("Source DB: $SourceDatabase. Included steps: $($ordered.Count). Steps with warnings: $($warnings.Count).")
         $lines.Add('Warnings are advisory. SQL Server determines the result of installation. External dependencies must be available. Literal and dynamic references are kept as written.')
         foreach ($n in $warnings) { foreach ($problem in ($n.Issues | Sort-Object)) { $lines.Add("$($n.Id): $problem") } }
-        [IO.File]::WriteAllText($report, ($lines -join $nl) + $nl, $enc)
-        [IO.File]::WriteAllText($install, ($out -join $nl) + $nl, $enc)
+        # Publish deferred batches before their main file and Install.sql last.
+        $phasePrefix = Join-Path $root $(if ($legacyLayout) { '_late\' }else { 'ref_' })
+        $publishOrder = @($writes.Keys | Sort-Object { if ($_.StartsWith($phasePrefix, [StringComparison]::OrdinalIgnoreCase)) { 0 }else { 1 } })
+        $writes[$report] = ($lines -join $nl) + $nl
+        $writes[$install] = ($out -join $nl) + $nl
+        Publish-MssqlInstallPackage -Paths ($publishOrder + @($report, $install)) -Writes $writes -Encoding $enc
     }
     [pscustomobject]@{InstallPath = $install; WarningsReport = $report; Planned = $ordered.Count; WarningCount = $warnings.Count; Ordered = @($ordered.Id); Warnings = @($warnings | Select-Object Id, Issues); PortableSelfReferences = $usesOwnName }
 }

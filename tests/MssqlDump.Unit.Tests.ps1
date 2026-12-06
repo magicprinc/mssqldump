@@ -107,4 +107,129 @@ ALTER TABLE [dbo].[Link] ADD CONSTRAINT [FK_Link_Child] FOREIGN KEY ([ChildId]) 
         Test-Path -LiteralPath (Join-Path $dump 'Install.sql') | Should -BeFalse
         Test-Path -LiteralPath (Join-Path $dump 'Install.warnings.txt') | Should -BeFalse
     }
+
+    It 'preserves an earlier runnable package when Install.sql cannot be published (<FailureMode>)' -TestCases @(
+        @{ FailureMode = 'blocked-output-path' }
+        if ($IsWindows) { @{ FailureMode = 'locked-manifest' } }
+    ) {
+        param($FailureMode)
+
+        $dump = Join-Path $TestDrive "existing-$FailureMode"
+        $child = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.Child.Table.sql' -Sql (
+            "CREATE TABLE [dbo].[Child] ([ParentId] int NULL);`nGO`n" +
+            "ALTER TABLE [dbo].[Child] ADD CONSTRAINT [FK_Child_Parent] FOREIGN KEY ([ParentId]) REFERENCES [dbo].[Parent] ([Id]);`nGO`n"
+        )
+        $parent = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.Parent.Table.sql' -Sql 'CREATE TABLE [dbo].[Parent] ([Id] int PRIMARY KEY);'
+        $manifest = Write-TestSqlFile -Root $dump -RelativePath 'Install.sql' -Sql (
+            ':r "table/dbo.Parent.Table.sql"' + "`nGO`n" + ':r "table/dbo.Child.Table.sql"' + "`nGO`n"
+        )
+        $report = Write-TestSqlFile -Root $dump -RelativePath 'Install.warnings.txt' -Sql 'Previous package report.'
+        $deferred = Join-Path $dump 'ref_keys/table/dbo.Child.Table.sql'
+        $oldPaths = @($child, $parent, $manifest, $report)
+        $before = @(Get-FileHash -LiteralPath $oldPaths | ForEach-Object Hash)
+
+        $output = @{}
+        $lock = $null
+        if ($FailureMode -eq 'locked-manifest') {
+            $lock = [IO.File]::Open($manifest, 'Open', 'Read', 'Read')
+        } else {
+            $output.OutputPath = Join-Path $TestDrive 'blocked-installer'
+            $null = [IO.Directory]::CreateDirectory((Join-Path $output.OutputPath 'Install.sql'))
+        }
+        $failure = $null
+        try {
+            $null = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles @output
+        } catch {
+            $failure = $_.Exception.GetBaseException()
+        } finally {
+            if ($lock) { $lock.Dispose() }
+        }
+
+        ($failure -is [IO.IOException] -or $failure -is [UnauthorizedAccessException]) | Should -BeTrue
+        $after = @(Get-FileHash -LiteralPath $oldPaths | ForEach-Object Hash)
+        ($after -join ',') | Should -BeExactly ($before -join ',')
+        Test-Path -LiteralPath $deferred | Should -BeFalse
+        if ($output.OutputPath) {
+            Test-Path -LiteralPath (Join-Path $output.OutputPath 'Install.warnings.txt') | Should -BeFalse
+        }
+
+        $result = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
+        [IO.File]::ReadAllText($result.InstallPath) | Should -Match 'ref_keys/table/dbo\.Child\.Table\.sql'
+        [IO.File]::ReadAllText($deferred) | Should -Match 'CONSTRAINT \[FK_Child_Parent\]'
+        $first = (Get-FileHash -LiteralPath $result.InstallPath).Hash
+        $result = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
+        (Get-FileHash -LiteralPath $result.InstallPath).Hash | Should -BeExactly $first
+    }
+
+    It 'orders views after explicitly qualified inserted and deleted objects' {
+        $dump = Join-Path $TestDrive 'qualified-pseudotable-names'
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'view/dbo.A.View.sql' -Sql 'CREATE VIEW dbo.A AS SELECT i.Id FROM dbo.inserted AS i JOIN dbo.deleted AS d ON i.Id = d.Id;'
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'view/dbo.inserted.View.sql' -Sql 'CREATE VIEW dbo.inserted AS SELECT 1 AS Id;'
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'view/dbo.deleted.View.sql' -Sql 'CREATE VIEW dbo.deleted AS SELECT 1 AS Id;'
+
+        $plan = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PlanOnly
+        $order = @($plan.Ordered -replace '\\', '/')
+        $viewIndex = [array]::IndexOf($order, 'view/dbo.A.View.sql#main')
+        foreach ($name in 'deleted', 'inserted') {
+            $index = [array]::IndexOf($order, "view/dbo.$name.View.sql#main")
+            $index | Should -BeGreaterThan -1
+            $viewIndex | Should -BeGreaterThan $index
+        }
+        $plan.WarningCount | Should -Be 0
+    }
+
+    It 'keeps unqualified trigger pseudo-tables out of the dependency graph' {
+        $dump = Join-Path $TestDrive 'trigger-pseudotables'
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.Items.Table.sql' -Sql (
+            "CREATE TABLE dbo.Items (Id int NOT NULL);`nGO`n" +
+            "CREATE TRIGGER dbo.TrItems ON dbo.Items AFTER UPDATE AS SELECT i.Id FROM inserted AS i JOIN deleted AS d ON i.Id = d.Id;`nGO`n"
+        )
+
+        $plan = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PlanOnly
+        ($plan.Ordered -join '/') | Should -Match 'dbo\.Items\.Table\.sql#main/.+dbo\.Items\.Table\.sql#triggers$'
+        $plan.WarningCount | Should -Be 0
+    }
+
+    It 'orders case-distinct objects by exact name without a false cycle' {
+        $dump = Join-Path $TestDrive 'case-distinct'
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'view/dbo.Item.View.sql' -Sql 'CREATE VIEW dbo.Item AS SELECT 1 AS Id;'
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'view/dbo.A.View.sql' -Sql 'CREATE VIEW dbo.A AS SELECT Id FROM dbo.Item;'
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'view/dbo.item.View~2.sql' -Sql 'CREATE VIEW dbo.item AS SELECT Id FROM dbo.A;'
+
+        $plan = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PlanOnly
+        ($plan.Ordered -join '/') | Should -MatchExactly 'dbo\.Item\.View\.sql#main/.+dbo\.A\.View\.sql#main/.+dbo\.item\.View~2\.sql#main$'
+        $plan.WarningCount | Should -Be 0
+    }
+
+    It 'still resolves a uniquely spelled view through a case-insensitive reference' {
+        $dump = Join-Path $TestDrive 'single-spelling'
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'view/dbo.A.View.sql' -Sql 'CREATE VIEW dbo.A AS SELECT Id FROM dbo.bASE;'
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'view/dbo.Base.View.sql' -Sql 'CREATE VIEW dbo.Base AS SELECT 1 AS Id;'
+
+        $plan = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PlanOnly
+        ($plan.Ordered -join '/') | Should -Match 'dbo\.Base\.View\.sql#main/.+dbo\.A\.View\.sql#main$'
+        $plan.WarningCount | Should -Be 0
+    }
+
+    It 'keeps the previous installer when a SQL folder cannot be enumerated' {
+        $dump = Join-Path $TestDrive 'unreadable-input'
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.Items.Table.sql' -Sql 'CREATE TABLE dbo.Items (Id int NOT NULL);'
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'view/dbo.Look.View.sql' -Sql 'CREATE VIEW dbo.Look AS SELECT Id FROM dbo.Items;'
+        $original = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
+        $before = [IO.File]::ReadAllText($original.InstallPath)
+        $blocked = Join-Path $dump 'view'
+        $directories = @(Get-ChildItem -LiteralPath $dump -Directory)
+        $tables = @(Get-ChildItem -LiteralPath (Join-Path $dump 'table') -File)
+        Mock Get-ChildItem {
+            if ($LiteralPath -eq $blocked) { Write-Error 'Cannot enumerate the view folder.' }
+            elseif ($Directory) { $directories }
+            else { $tables }
+        }
+
+        $ErrorActionPreference = 'Continue'
+        {
+            Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
+        } | Should -Throw '*Cannot enumerate the view folder*'
+        [IO.File]::ReadAllText($original.InstallPath) | Should -BeExactly $before
+    }
 }

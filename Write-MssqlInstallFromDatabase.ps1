@@ -124,6 +124,7 @@ try {
         'FullTextCatalogs', 'FullTextStopLists', 'SearchPropertyLists') {
         $property = 'CopyAll' + $group; $transfer.$property = $true
     }
+    if (Test-MssqlSecurityPolicySupport $db) { $transfer.CopyAllSecurityPolicies = $true }
 
     # Export definitions without references to the destination database.
     $o = $transfer.Options
@@ -165,7 +166,7 @@ ORDER BY source_name, target_name
     $scriptedModules = [Collections.Generic.HashSet[int]]::new()
     $hasMemoryOptimizedDdl = $false
     $identifier = '(?:\[(?:[^\]]|\]\])+\]|"[^"]+"|[\p{L}_][\p{L}\p{N}_@$#]*)'
-    $head = "(?is)\A\s*(?:CREATE(?:\s+OR\s+ALTER)?|ALTER)\s+(?:TABLE|SCHEMA|VIEW|PROC(?:EDURE)?|TRIGGER|FUNCTION|SEQUENCE|TYPE|SYNONYM|RULE|DEFAULT|XML\s+SCHEMA\s+COLLECTION|PARTITION\s+(?:FUNCTION|SCHEME))\s+($identifier(?:\s*\.\s*$identifier)?)"
+    $head = "(?is)\A\s*(?:CREATE(?:\s+OR\s+ALTER)?|ALTER)\s+(?:TABLE|SCHEMA|VIEW|PROC(?:EDURE)?|TRIGGER|FUNCTION|SEQUENCE|TYPE|SYNONYM|RULE|DEFAULT|SECURITY\s+POLICY|XML\s+SCHEMA\s+COLLECTION|PARTITION\s+(?:FUNCTION|SCHEME))\s+($identifier(?:\s*\.\s*$identifier)?)"
     foreach ($batch in ($batches | ForEach-Object { Split-MssqlSmoBatch -Sql $_ -Parser $parser })) {
         $body = $batch.Sql
         $errors = $null

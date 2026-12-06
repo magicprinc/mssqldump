@@ -26,6 +26,8 @@ $suffix = [guid]::NewGuid().ToString('N').Substring(0, 16)
 $source = 'mssqldump_e2e_' + $suffix + '_source'
 $restored = 'mssqldump_e2e_' + $suffix + '_restored'
 $direct = 'mssqldump_e2e_' + $suffix + '_direct'
+$caseSource = 'mssqldump_e2e_' + $suffix + '_case_source'
+$caseTarget = 'mssqldump_e2e_' + $suffix + '_case_target'
 $created = [Collections.Generic.List[string]]::new()
 
 if ($ModulePath) {
@@ -162,6 +164,30 @@ function Invoke-E2EInstall {
     Invoke-E2ESql -Database $Database -InputFile $install | Out-Null
 }
 
+function Assert-E2ETenantPolicy {
+    param([string]$Database)
+    $query = @'
+SELECT COUNT(*) AS Total
+FROM sys.security_policies AS policy
+JOIN sys.security_predicates AS predicate ON predicate.object_id = policy.object_id
+WHERE SCHEMA_NAME(policy.schema_id) = N'lab'
+  AND policy.name = N'TenantPolicy' AND policy.is_enabled = 1
+  AND predicate.predicate_type_desc = N'FILTER'
+  AND predicate.target_object_id = OBJECT_ID(N'lab.TenantRows');
+'@
+    Assert-E2EEqual -Expected 1 -Actual ([int](Invoke-E2ESql -Database $Database -Query $query).Total) -Context "$Database enabled tenant policy"
+}
+
+function Assert-E2ETenantRowVisibility {
+    param([string]$Database, [int]$TenantId, [int]$ExpectedCount, [string]$ExpectedName)
+    $query = "EXEC sys.sp_set_session_context @key = N'TenantId', @value = $TenantId; SELECT COUNT(*) AS Total, MIN(RowName) AS RowName FROM lab.TenantRows;"
+    $row = Invoke-E2ESql -Database $Database -Query $query
+    Assert-E2EEqual -Expected $ExpectedCount -Actual ([int]$row.Total) -Context "$Database tenant $TenantId row count"
+    if ($ExpectedCount -gt 0) {
+        Assert-E2EEqual -Expected $ExpectedName -Actual ([string]$row.RowName) -Context "$Database tenant $TenantId row name"
+    }
+}
+
 $testFailed = $false
 try {
     $tempItem = Get-Item -LiteralPath $tempRoot -Force -ErrorAction Stop
@@ -173,17 +199,21 @@ try {
         throw 'Refusing a reparse-point test directory.'
     }
     $ownedTestRoot = $directory.FullName
-    foreach ($name in @($source, $restored, $direct)) {
+    foreach ($name in @($source, $restored, $direct, $caseSource, $caseTarget)) {
         $exists = Invoke-E2ESql -Database master -Query "SELECT DB_ID(N'$name') AS Id;"
         if ($exists.Id -ne [DBNull]::Value) {
             throw 'Refusing to reuse an existing fixture database.'
         }
         $created.Add($name)
-        Invoke-E2ESql -Database master -Query "CREATE DATABASE [$name];" | Out-Null
+        $collation = if ($name -in @($caseSource, $caseTarget)) { ' COLLATE Latin1_General_100_CS_AS' } else { '' }
+        Invoke-E2ESql -Database master -Query "CREATE DATABASE [$name]$collation;" | Out-Null
     }
     $fixture = Join-Path $PSScriptRoot 'Fixture.sql'
     Invoke-E2ESql -Database $source -InputFile $fixture -Variable @("SourceDatabase=$source") | Out-Null
     Assert-E2EEqual -Expected 2 -Actual ([int](Invoke-E2ESql -Database $source -Query 'SELECT COUNT(*) AS Total FROM lab.Parent;').Total) -Context 'Source seed count'
+    Assert-E2ETenantPolicy -Database $source
+    Assert-E2ETenantRowVisibility -Database $source -TenantId 1 -ExpectedCount 1 -ExpectedName 'tenant-one'
+    Assert-E2ETenantRowVisibility -Database $source -TenantId 2 -ExpectedCount 1 -ExpectedName 'tenant-two'
 
     $exportArgs = @{Server = $Server; Database = $source; OutputDirectory = (Join-Path $testRoot 'export') }
     if ($Credential) {
@@ -267,6 +297,60 @@ try {
         }
     }
     Invoke-E2EInstall -Database $direct -Folder $directArgs.OutputDirectory
+
+    $regressionErrors = [Collections.Generic.List[string]]::new()
+    foreach ($target in @($restored, $direct)) {
+        try {
+            Assert-E2ETenantPolicy -Database $target
+        } catch {
+            $regressionErrors.Add("Tenant policy metadata failed in $target`: $($_.Exception.Message)")
+        }
+        try {
+            Assert-E2ETenantRowVisibility -Database $target -TenantId 1 -ExpectedCount 0
+            Assert-E2ETenantRowVisibility -Database $target -TenantId 2 -ExpectedCount 0
+            Invoke-E2ESql -Database $target -Query "INSERT lab.TenantRows (TenantId, RowName) VALUES (1, N'tenant-one'), (2, N'tenant-two');" | Out-Null
+            try {
+                Assert-E2ETenantRowVisibility -Database $target -TenantId 1 -ExpectedCount 1 -ExpectedName 'tenant-one'
+                Assert-E2ETenantRowVisibility -Database $target -TenantId 2 -ExpectedCount 1 -ExpectedName 'tenant-two'
+            } finally {
+                foreach ($tenantId in @(1, 2)) {
+                    Invoke-E2ESql -Database $target -Query "EXEC sys.sp_set_session_context @key = N'TenantId', @value = $tenantId; DELETE FROM lab.TenantRows;" | Out-Null
+                }
+            }
+        } catch {
+            $regressionErrors.Add("Tenant visibility failed in $target`: $($_.Exception.Message)")
+        }
+    }
+
+    try {
+        foreach ($database in @($caseSource, $caseTarget)) {
+            Assert-E2EEqual -Expected 'Latin1_General_100_CS_AS' -Actual ([string](Invoke-E2ESql -Database $database -Query 'SELECT CONVERT(sysname, DATABASEPROPERTYEX(DB_NAME(), N''Collation'')) AS Collation;').Collation) -Context "$database case-sensitive collation"
+        }
+        Invoke-E2ESql -Database $caseSource -Query 'CREATE SCHEMA lab;' | Out-Null
+        Invoke-E2ESql -Database $caseSource -Query 'CREATE PROCEDURE lab.EchoCase AS SELECT 11 AS Marker;' | Out-Null
+        Invoke-E2ESql -Database $caseSource -Query 'CREATE PROCEDURE lab.echocase AS SELECT 22 AS Marker;' | Out-Null
+        Assert-E2EEqual -Expected 11 -Actual ([int](Invoke-E2ESql -Database $caseSource -Query 'EXEC lab.EchoCase;').Marker) -Context 'Case source upper procedure'
+        Assert-E2EEqual -Expected 22 -Actual ([int](Invoke-E2ESql -Database $caseSource -Query 'EXEC lab.echocase;').Marker) -Context 'Case source lower procedure'
+        $caseArgs = $exportArgs.Clone()
+        $caseArgs.Database = $caseSource
+        $caseArgs.OutputDirectory = Join-Path $testRoot 'case-export'
+        & $exporter @caseArgs | Out-Null
+        $paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($file in Get-ChildItem -LiteralPath $caseArgs.OutputDirectory -Recurse -File -Filter '*.sql') {
+            $relative = [IO.Path]::GetRelativePath($caseArgs.OutputDirectory, $file.FullName)
+            if (-not $paths.Add($relative)) {
+                throw "Case-equivalent SQL include path: $relative"
+            }
+        }
+        Invoke-E2EInstall -Database $caseTarget -Folder $caseArgs.OutputDirectory
+        Assert-E2EEqual -Expected 11 -Actual ([int](Invoke-E2ESql -Database $caseTarget -Query 'EXEC lab.EchoCase;').Marker) -Context 'Case target upper procedure'
+        Assert-E2EEqual -Expected 22 -Actual ([int](Invoke-E2ESql -Database $caseTarget -Query 'EXEC lab.echocase;').Marker) -Context 'Case target lower procedure'
+    } catch {
+        $regressionErrors.Add("Case-sensitive procedure round trip failed: $($_.Exception.Message)")
+    }
+    if ($regressionErrors.Count) {
+        throw ($regressionErrors -join "`n")
+    }
 
     $expected = @(Get-E2ECatalog -Database $source)
     $triggerProbe = @'

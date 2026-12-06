@@ -40,6 +40,22 @@ END;
 GO
 CREATE SYNONYM lab.ParentAlias FOR lab.Parent;
 GO
+CREATE TABLE lab.TenantRows (
+	TenantId int NOT NULL,
+	RowName nvarchar(60) NOT NULL,
+	CONSTRAINT PK_TenantRows PRIMARY KEY (TenantId, RowName)
+);
+GO
+INSERT lab.TenantRows (TenantId, RowName) VALUES (1, N'tenant-one'), (2, N'tenant-two');
+GO
+CREATE FUNCTION lab.TenantPredicate(@TenantId int)
+RETURNS TABLE WITH SCHEMABINDING AS
+	RETURN SELECT 1 AS Allowed WHERE @TenantId = CONVERT(int, SESSION_CONTEXT(N'TenantId'));
+GO
+CREATE SECURITY POLICY lab.TenantPolicy
+	ADD FILTER PREDICATE lab.TenantPredicate(TenantId) ON lab.TenantRows
+	WITH (STATE = ON);
+GO
 INSERT lab.Parent(Name) VALUES (N'alpha'), (N'beta');
 INSERT lab.Child(ParentId, Label) VALUES (1, N'first');
 GO

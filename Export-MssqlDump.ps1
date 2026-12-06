@@ -111,6 +111,9 @@ try {
         rule=@('Rules'); default=@('Defaults'); partition=@('PartitionFunctions', 'PartitionSchemes');
         fulltext =@('FullTextCatalogs', 'FullTextStopLists', 'SearchPropertyLists');
     }
+    if (Test-MssqlSecurityPolicySupport $db) {
+        $groups['securitypolicy'] = @('SecurityPolicies')
+    }
     # Load metadata in batches for collections whose objects otherwise query SMO individually.
     $prefetchTypes = @{
         Tables               = [Microsoft.SqlServer.Management.Smo.Table]
@@ -119,6 +122,7 @@ try {
         UserDefinedFunctions = [Microsoft.SqlServer.Management.Smo.UserDefinedFunction]
     }
     $counts = [ordered]@{}
+    $reservedPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     # Sort objects for stable output across exports.
     foreach ($folder in $groups.Keys) {
         $counts[$folder] = 0
@@ -140,7 +144,7 @@ try {
             if ($prefetchType) {
                 $db.PrefetchObjects($prefetchType, $o)
             }
-            foreach ($obj in @($db.$collection | Sort-Object Schema, Name)) {
+            foreach ($obj in @($db.$collection | Sort-Object -CaseSensitive Schema, Name)) {
                 if ($null -eq $obj -or ($obj.PSObject.Properties['IsSystemObject'] -and $obj.IsSystemObject)) { continue }
                 if ($folder -eq 'schema' -and ($obj.Name -in @('dbo', 'guest', 'sys', 'INFORMATION_SCHEMA', 'db_owner', 'db_accessadmin', 'db_securityadmin', 'db_ddladmin', 'db_backupoperator', 'db_datareader', 'db_datawriter', 'db_denydatareader', 'db_denydatawriter'))) { continue }
                 # The filename records schema, object name and SMO type.
@@ -154,7 +158,12 @@ try {
                 # Preserve GO batch boundaries and qualify module names where needed.
                 $dir = Join-Path $dest $folder
                 $null = [IO.Directory]::CreateDirectory($dir)
-                $filename = Join-Path $dir ($label + '.' + $obj.GetType().Name + '.sql')
+                $stem = $label + '.' + $obj.GetType().Name
+                $filename = Join-Path $dir "$stem.sql"
+                # Windows paths can collide even when SQL Server treats both names as distinct.
+                for ($suffix = 2; !$reservedPaths.Add($filename); $suffix++) {
+                    $filename = Join-Path $dir "$stem~$suffix.sql"
+                }
                 $parts = foreach ($part in $sql) { $part.TrimEnd(); if ($part -notmatch '(?im)^\s*GO\s*\z') { 'GO' } }
                 $ddl = ($parts -join [Environment]::NewLine) + [Environment]::NewLine
                 if ($folder -in @('sp', 'view', 'udf', 'table') -and $obj.PSObject.Properties['Schema']) {
@@ -171,6 +180,7 @@ try {
     # Build the installer after all object definitions have been written.
     if ($counts['table'] + $counts['sp'] + $counts['view'] -eq 0) { throw 'Empty export; existing dump not replaced.' }
     if (!$counts['fulltext']) { $counts.Remove('fulltext') }
+    if (!$counts['securitypolicy']) { $counts.Remove('securitypolicy') }
     $install = Write-MssqlInstall -DumpPath $dest -SourceDatabase $Database -ScriptDomPath $dom -PrepareFiles
 
     [pscustomobject]@{Path = $stage; Counts = $counts; Install = $install.InstallPath; WarningsReport = $install.WarningsReport; PlannedSteps = $install.Planned; WarnedSteps = $install.WarningCount }

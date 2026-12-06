@@ -105,6 +105,12 @@ function Open-MssqlSchemaConnection {
     }
 }
 
+function Test-MssqlSecurityPolicySupport($Database) {
+    return [Microsoft.SqlServer.Management.Smo.SmoUtility]::IsSupportedObject(
+        [Microsoft.SqlServer.Management.Smo.SecurityPolicy], $Database.ServerVersion,
+        $Database.DatabaseEngineType, $Database.DatabaseEngineEdition)
+}
+
 function Assert-MssqlEmptyOutputDirectory([string]$Path) {
     $directory = [IO.DirectoryInfo]::new($Path)
     if (!$directory.Parent) { throw 'Choose an output directory, not the root of a drive.' }
