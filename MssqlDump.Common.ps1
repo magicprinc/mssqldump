@@ -16,7 +16,7 @@ function Assert-MssqlSchemaAccess($Connection, [string]$Database) {
 function Open-MssqlSchemaConnection {
     param(
         [string]$Database, [string]$ApplicationName, [string]$Server, [PSCredential]$Credential,
-        [bool]$LocalWindowsAuth, [string]$ModulePath, [bool]$TrustServerCertificate
+        [bool]$LocalWindowsAuth, [string]$ModulePath, [bool]$TrustServerCertificate, [switch]$ProfileConnection
     )
     $skipCertificateCheck = [bool]$TrustServerCertificate
     if ($LocalWindowsAuth) {
@@ -97,6 +97,10 @@ function Open-MssqlSchemaConnection {
                 $secret.Dispose()
             }
         }
+        if ($ProfileConnection) {
+            throw 'Cannot verify the SQL connection and schema access. Check the server, database, login, certificate and VIEW DEFINITION permission.'
+        }
+
         throw
     }
 }

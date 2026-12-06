@@ -14,14 +14,29 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Server')][ValidateNotNullOrEmpty()][string]$Server,
     [Parameter(ParameterSetName = 'Server')][PSCredential]$Credential,
     [Parameter(Mandatory, ParameterSetName = 'Local')][switch]$LocalWindowsAuth,
-    [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9_][A-Za-z0-9_.-]*$')][string]$Database,
+    [Parameter(Mandatory, ParameterSetName = 'Server')]
+    [Parameter(Mandatory, ParameterSetName = 'Local')]
+    [Parameter(ParameterSetName = 'Profile')][ValidatePattern('^[A-Za-z0-9_][A-Za-z0-9_.-]*$')][string]$Database,
     [Parameter(Mandatory)][string]$OutputDirectory,
     [string]$ModulePath,
-    [switch]$TrustServerCertificate
+    [switch]$TrustServerCertificate,
+    [Parameter(Mandatory, ParameterSetName = 'Profile')][Alias('Profile')][ValidateNotNullOrEmpty()][string]$ConnectionProfile
 )
-# Select one connection mode: explicit server or Windows local shared memory.
+# Resolve named profiles before computing the output path or connecting.
 $ErrorActionPreference = 'Stop'
 $stage = $null
+$connection = @{
+    Database         = $Database
+    Server           = $Server
+    Credential       = $Credential
+    LocalWindowsAuth = [bool]$LocalWindowsAuth
+}
+if ($PSCmdlet.ParameterSetName -eq 'Profile') {
+    . (Join-Path $PSScriptRoot 'MssqlDump.Profiles.ps1')
+    $connection = Resolve-MssqlProfile -Path (Get-MssqlProfilePath) -Name $ConnectionProfile -Database $Database
+    $connection.ProfileConnection = $true
+    $Database = $connection.Database
+}
 
 function Split-MssqlSmoBatch([string]$Sql, $Parser) {
     $phase = 0
@@ -79,13 +94,18 @@ ORDER BY o.object_id
     throw "Cannot determine the source schema for the unqualified SQL module $Name."
 }
 
-$dest = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
-$dest = [IO.Path]::TrimEndingDirectorySeparator($dest)
-. (Join-Path $PSScriptRoot 'MssqlDump.Common.ps1')
-Assert-MssqlEmptyOutputDirectory $dest
-$session = Open-MssqlSchemaConnection -Database $Database -ApplicationName 'DDL install script' -Server $Server -Credential $Credential `
-    -LocalWindowsAuth ([bool]$LocalWindowsAuth) `
-    -ModulePath $ModulePath -TrustServerCertificate ([bool]$TrustServerCertificate)
+try {
+    $dest = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
+    $dest = [IO.Path]::TrimEndingDirectorySeparator($dest)
+    . (Join-Path $PSScriptRoot 'MssqlDump.Common.ps1')
+    Assert-MssqlEmptyOutputDirectory $dest
+    $session = Open-MssqlSchemaConnection @connection -ApplicationName 'DDL install script' `
+        -ModulePath $ModulePath -TrustServerCertificate ([bool]$TrustServerCertificate)
+} finally {
+    if ($PSCmdlet.ParameterSetName -eq 'Profile' -and $connection.Credential) {
+        $connection.Credential.Password.Dispose()
+    }
+}
 $c = $session.Connection
 $db = $session.Database
 try {

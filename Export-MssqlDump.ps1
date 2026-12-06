@@ -23,14 +23,29 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Server')][ValidateNotNullOrEmpty()][string]$Server,
     [Parameter(ParameterSetName = 'Server')][PSCredential]$Credential,
     [Parameter(Mandatory, ParameterSetName = 'Local')][switch]$LocalWindowsAuth,
-    [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9_][A-Za-z0-9_.-]*$')][string]$Database,
+    [Parameter(Mandatory, ParameterSetName = 'Server')]
+    [Parameter(Mandatory, ParameterSetName = 'Local')]
+    [Parameter(ParameterSetName = 'Profile')][ValidatePattern('^[A-Za-z0-9_][A-Za-z0-9_.-]*$')][string]$Database,
     [string]$OutputDirectory,
     [string]$ModulePath,
-    [switch]$TrustServerCertificate
+    [switch]$TrustServerCertificate,
+    [Parameter(Mandatory, ParameterSetName = 'Profile')][Alias('Profile')][ValidateNotNullOrEmpty()][string]$ConnectionProfile
 )
-# Select one connection mode: explicit server or Windows local shared memory.
+# Resolve named profiles before computing the output path or connecting.
 $ErrorActionPreference = 'Stop'
 $stage = $null
+$connection = @{
+    Database         = $Database
+    Server           = $Server
+    Credential       = $Credential
+    LocalWindowsAuth = [bool]$LocalWindowsAuth
+}
+if ($PSCmdlet.ParameterSetName -eq 'Profile') {
+    . (Join-Path $PSScriptRoot 'MssqlDump.Profiles.ps1')
+    $connection = Resolve-MssqlProfile -Path (Get-MssqlProfilePath) -Name $ConnectionProfile -Database $Database
+    $connection.ProfileConnection = $true
+    $Database = $connection.Database
+}
 
 # SMO sometimes omits the schema in CREATE. Add it only to parsed module names.
 function Add-ModuleSchema {
@@ -50,21 +65,26 @@ function Add-ModuleSchema {
     return $Sql
 }
 
-# Resolve the output path before connecting; it is relative to the caller.
-if (!$OutputDirectory) {
-    if ($Database.EndsWith('.') -or $Database -match '^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)') {
-        throw 'Unsafe database folder name. Specify -OutputDirectory.'
+try {
+    # Resolve the output path before connecting; it is relative to the caller.
+    if (!$OutputDirectory) {
+        if ($Database.EndsWith('.') -or $Database -match '^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)') {
+            throw 'Unsafe database folder name. Specify -OutputDirectory.'
+        }
+        $OutputDirectory = Join-Path (Join-Path '.' 'mssqldump') $Database
     }
-    $OutputDirectory = Join-Path (Join-Path '.' 'mssqldump') $Database
-}
 
-$dest = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
-$dest = [IO.Path]::TrimEndingDirectorySeparator($dest)
-. (Join-Path $PSScriptRoot 'MssqlDump.Common.ps1')
-Assert-MssqlEmptyOutputDirectory $dest
-$session = Open-MssqlSchemaConnection -Database $Database -ApplicationName 'DDL schema export' -Server $Server -Credential $Credential `
-    -LocalWindowsAuth ([bool]$LocalWindowsAuth) `
-    -ModulePath $ModulePath -TrustServerCertificate ([bool]$TrustServerCertificate)
+    $dest = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
+    $dest = [IO.Path]::TrimEndingDirectorySeparator($dest)
+    . (Join-Path $PSScriptRoot 'MssqlDump.Common.ps1')
+    Assert-MssqlEmptyOutputDirectory $dest
+    $session = Open-MssqlSchemaConnection @connection -ApplicationName 'DDL schema export' `
+        -ModulePath $ModulePath -TrustServerCertificate ([bool]$TrustServerCertificate)
+} finally {
+    if ($PSCmdlet.ParameterSetName -eq 'Profile' -and $connection.Credential) {
+        $connection.Credential.Password.Dispose()
+    }
+}
 $c = $session.Connection
 $db = $session.Database
 try {
@@ -91,12 +111,35 @@ try {
         rule=@('Rules'); default=@('Defaults'); partition=@('PartitionFunctions', 'PartitionSchemes');
         fulltext =@('FullTextCatalogs', 'FullTextStopLists', 'SearchPropertyLists');
     }
+    # Load metadata in batches for collections whose objects otherwise query SMO individually.
+    $prefetchTypes = @{
+        Tables               = [Microsoft.SqlServer.Management.Smo.Table]
+        StoredProcedures     = [Microsoft.SqlServer.Management.Smo.StoredProcedure]
+        Views                = [Microsoft.SqlServer.Management.Smo.View]
+        UserDefinedFunctions = [Microsoft.SqlServer.Management.Smo.UserDefinedFunction]
+    }
     $counts = [ordered]@{}
     # Sort objects for stable output across exports.
     foreach ($folder in $groups.Keys) {
         $counts[$folder] = 0
         foreach ($collection in $groups[$folder]) {
             if (!$db.PSObject.Properties[$collection]) { throw "Missing SMO collection $collection" }
+            # Script definitions only; exclude data, DROP statements and permissions.
+            $o = [Microsoft.SqlServer.Management.Smo.ScriptingOptions]::new()
+            $o.ScriptSchema = $true; $o.ScriptData = $false; $o.IncludeHeaders = $false
+            $o.IncludeDatabaseContext = $false; $o.ScriptDrops = $false; $o.WithDependencies = $false
+            $o.SchemaQualify = $true; $o.SchemaQualifyForeignKeysReferences = $true
+            $o.Permissions = $false; $o.ExtendedProperties = $true; $o.IncludeIfNotExists = $false
+            # Keep indexes, constraints and triggers with their parent table or view.
+            if ($folder -eq 'table' -or $folder -eq 'view') {
+                $o.DriAll = $true; $o.Indexes = $true; $o.Triggers = $true
+                $o.FullTextIndexes = $true; $o.XmlIndexes = $true; $o.SpatialIndexes = $true
+                $o.ScriptDataCompression = $true
+            }
+            $prefetchType = $prefetchTypes[$collection]
+            if ($prefetchType) {
+                $db.PrefetchObjects($prefetchType, $o)
+            }
             foreach ($obj in @($db.$collection | Sort-Object Schema, Name)) {
                 if ($null -eq $obj -or ($obj.PSObject.Properties['IsSystemObject'] -and $obj.IsSystemObject)) { continue }
                 if ($folder -eq 'schema' -and ($obj.Name -in @('dbo', 'guest', 'sys', 'INFORMATION_SCHEMA', 'db_owner', 'db_accessadmin', 'db_securityadmin', 'db_ddladmin', 'db_backupoperator', 'db_datareader', 'db_datawriter', 'db_denydatareader', 'db_denydatawriter'))) { continue }
@@ -105,18 +148,6 @@ try {
                 $label = ConvertTo-MssqlFileLabel $label
                 if ($label.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0 -or $label.EndsWith('.')) {
                     throw "Object name cannot be represented safely as a Windows filename ($folder)."
-                }
-                # Script definitions only; exclude data, DROP statements and permissions.
-                $o = [Microsoft.SqlServer.Management.Smo.ScriptingOptions]::new()
-                $o.ScriptSchema = $true; $o.ScriptData = $false; $o.IncludeHeaders = $false
-                $o.IncludeDatabaseContext = $false; $o.ScriptDrops = $false; $o.WithDependencies = $false
-                $o.SchemaQualify = $true; $o.SchemaQualifyForeignKeysReferences = $true
-                $o.Permissions = $false; $o.ExtendedProperties = $true; $o.IncludeIfNotExists = $false
-                # Keep indexes, constraints and triggers with their parent table or view.
-                if ($folder -eq 'table' -or $folder -eq 'view') {
-                    $o.DriAll = $true; $o.Indexes = $true; $o.Triggers = $true
-                    $o.FullTextIndexes = $true; $o.XmlIndexes = $true; $o.SpatialIndexes = $true
-                    $o.ScriptDataCompression = $true
                 }
                 $sql = @($obj.Script($o) | Where-Object { ![string]::IsNullOrWhiteSpace($_) })
                 if ($sql.Count -eq 0) { throw "An object in $folder has no readable definition." }

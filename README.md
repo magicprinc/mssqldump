@@ -26,6 +26,28 @@ On Windows, omit `-Credential` to connect with your Windows account. Use `-Local
 
 Keep the whole output folder. `Install.sql` includes the object files by relative path, and `Install.warnings.txt` lists unresolved or external references and parsing warnings.
 
+## Save a connection profile
+
+Run the wizard from the checkout. It checks the connection and schema access before saving. Add -WhatIf to run the check without saving.
+
+```powershell
+./New-MssqlDumpProfile.ps1
+./Export-MssqlDump.ps1 -Profile Orders
+./Write-MssqlInstallFromDatabase.ps1 -Profile Orders -OutputDirectory './Orders-install'
+```
+
+Choose `windows` to use your current Windows identity. Enter `lpc:.` for the default local SQL Server instance. For SQL logins, install and register a local SecretStore first. Reuse an existing registration if you have one.
+
+```powershell
+Install-Module Microsoft.PowerShell.SecretManagement -RequiredVersion 1.1.2 -Scope CurrentUser
+Install-Module Microsoft.PowerShell.SecretStore -RequiredVersion 1.0.6 -Scope CurrentUser
+Register-SecretVault -Name MssqlDumpLocal -ModuleName Microsoft.PowerShell.SecretStore
+```
+
+Enter the registration name in the wizard. It saves connection settings to `$HOME/.config/fink/mssqldump/credentials.json` and stores SQL credentials in SecretStore. Keep the config in a directory you control. If needed, use `-Database` to override the database saved in the profile.
+
+Existing named JSON entries with `type: mssql`, `host`, `port`, `user` and `password` also work from the same file. Pass `-Database` for these entries. The wizard adds new profiles in the SecretStore or Windows format. For a test server with an untrusted certificate, pass `-TrustServerCertificate` on each command that connects.
+
 ## Install in an empty database
 
 Create a new empty database and connect as its owner. Prepare any external dependencies listed in `Install.warnings.txt`. Run the following from the dump folder so the includes resolve.
@@ -61,3 +83,5 @@ Put [Gitleaks](https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1) on `PA
 ```
 
 This runs static checks and Pester unit tests. GitHub Actions also pulls Microsoft SQL Server Developer for a round trip with a synthetic fixture. To run the same round trip against a disposable test instance, use `./build.ps1 -Integration -Server <server>` and give it the credentials of that instance if needed.
+
+The separate profile round trip is in tests/Invoke-ProfileE2E.ps1. Run it in a fresh disposable Linux PowerShell container sharing the network of a disposable SQL Server container. Pass the test server password through MSSQL_SA_PASSWORD and remove both containers afterwards.
