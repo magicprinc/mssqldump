@@ -1,3 +1,5 @@
+# Copyright © 2026 Andrej Fink (magicprince)
+
 <#
 .SYNOPSIS
 Adds and verifies a named SQL Server connection profile.

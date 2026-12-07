@@ -1,3 +1,5 @@
+# Copyright © 2026 Andrej Fink (magicprince)
+
 <#
 .SYNOPSIS
 Builds Install.sql with SQLCMD includes from a database schema.

@@ -1,3 +1,5 @@
+# Copyright © 2026 Andrej Fink (magicprince)
+
 <#
 .SYNOPSIS
 Exports a SQL Server schema into separate SQL files without SSMS or data rows.

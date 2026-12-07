@@ -1,3 +1,5 @@
+# Copyright © 2026 Andrej Fink (magicprince)
+
 #requires -Version 7.3
 <#
 .SYNOPSIS

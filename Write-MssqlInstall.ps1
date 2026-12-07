@@ -1,3 +1,5 @@
+# Copyright © 2026 Andrej Fink (magicprince)
+
 <#
 .SYNOPSIS
 Builds Install.sql and Install.warnings.txt from an exported schema.

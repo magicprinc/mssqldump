@@ -1,3 +1,5 @@
+# Copyright © 2026 Andrej Fink (magicprince)
+
 BeforeAll {
     $sourceRoot = Split-Path -Parent $PSScriptRoot
     . (Join-Path $sourceRoot 'MssqlDump.Profiles.ps1')
