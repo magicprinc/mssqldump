@@ -76,6 +76,37 @@ END;
         [IO.File]::ReadAllText($scheme) | Should -BeExactly $sql
     }
 
+    It 'reports actual legacy COLLATE clauses and ignores modern collations and SQL text' {
+        $dump = Join-Path $TestDrive 'legacy-collations'
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.Collations.Table.sql' -Sql @"
+CREATE TABLE dbo.Collations (
+    OldCase varchar(20) COLLATE Cyrillic_General_CS_AS,
+    OldSql varchar(20) COLLATE SQL_Latin1_General_CP1_CI_AS,
+    Modern varchar(20) COLLATE Cyrillic_General_100_CI_AS_SC,
+    Inherited varchar(20) COLLATE DATABASE_DEFAULT
+);
+-- COLLATE SQL_Latin1_General_CP437_CI_AS
+GO
+"@
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'view/dbo.CollationExpression.View.sql' -Sql @"
+CREATE VIEW dbo.CollationExpression AS
+SELECT OldCase COLLATE Cyrillic_General_CI_AS AS DisplayName,
+       N'COLLATE SQL_Latin1_General_CP437_CI_AS' AS SqlText
+FROM dbo.Collations;
+GO
+"@
+
+        $plan = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PlanOnly
+
+        $legacy = @($plan.Warnings.Issues | Where-Object { $_ -like 'Legacy collation:*' })
+        $legacy.Count | Should -Be 3
+        ($legacy -join ' ') | Should -Match 'Cyrillic_General_100_CS_AS_SC'
+        ($legacy -join ' ') | Should -Match 'Cyrillic_General_100_CI_AS_SC'
+        ($legacy -join ' ') | Should -Match 'Latin1_General_100_CI_AS_SC'
+        ($legacy -join ' ') | Should -Not -Match 'CP437|DATABASE_DEFAULT'
+        Test-Path -LiteralPath $plan.InstallPath | Should -BeFalse
+    }
+
     It 'plans foreign keys after both tables and keeps full-text work after commit' {
         $dump = Join-Path $TestDrive 'ordering'
         $null = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.Child.sql' -Sql @'
@@ -213,7 +244,39 @@ ALTER TABLE [dbo].[Link] ADD CONSTRAINT [FK_Link_Child] FOREIGN KEY ([ChildId]) 
 
         $plan = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PlanOnly
         ($plan.Ordered -join '/') | Should -MatchExactly 'dbo\.Item\.View\.sql#main/.+dbo\.A\.View\.sql#main/.+dbo\.item\.View~2\.sql#main$'
-        $plan.WarningCount | Should -Be 0
+        $plan.WarningCount | Should -Be 1
+        $caseWarning = @($plan.Warnings.Issues)[0]
+        $caseWarning | Should -MatchExactly 'may collide under a case-insensitive target collation'
+        $caseWarning | Should -MatchExactly '\[dbo\]\.\[Item\]'
+        $caseWarning | Should -MatchExactly '\[dbo\]\.\[item\]'
+    }
+
+    It 'warns about case-distinct table types in the installer report' {
+        $dump = Join-Path $TestDrive 'case-distinct-types'
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'type/dbo.ItemList.UserDefinedTableType.sql' -Sql 'CREATE TYPE dbo.ItemList AS TABLE (Id int);'
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'type/dbo.ITEMLIST.UserDefinedTableType~2.sql' -Sql 'CREATE TYPE dbo.ITEMLIST AS TABLE (Id bigint);'
+
+        $result = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
+
+        $lines = @(Select-String -LiteralPath $result.WarningsReport -SimpleMatch 'may collide under a case-insensitive target collation')
+        $lines.Count | Should -Be 1
+        $lines[0].Line | Should -MatchExactly '\[dbo\]\.\[ItemList\]'
+        $lines[0].Line | Should -MatchExactly '\[dbo\]\.\[ITEMLIST\]'
+    }
+
+    It 'uses the parent schema for unqualified DML trigger names' {
+        $dump = Join-Path $TestDrive 'case-distinct-triggers'
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'schema/lab.Schema.sql' -Sql 'CREATE SCHEMA lab;'
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'table/lab.Item.Table.sql' -Sql 'CREATE TABLE lab.Item (Id int);'
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'trigger/lab.TriggerCase.Trigger.sql' -Sql 'CREATE TRIGGER TriggerCase ON lab.Item AFTER INSERT AS RETURN;'
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'trigger/lab.triggercase.Trigger~2.sql' -Sql 'CREATE TRIGGER lab.triggercase ON lab.Item AFTER UPDATE AS RETURN;'
+
+        $plan = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PlanOnly
+
+        $warning = @($plan.Warnings.Issues | Where-Object { $_ -like '*may collide under a case-insensitive target collation*' })
+        $warning.Count | Should -Be 1
+        $warning[0] | Should -MatchExactly '\[lab\]\.\[TriggerCase\]'
+        $warning[0] | Should -MatchExactly '\[lab\]\.\[triggercase\]'
     }
 
     It 'still resolves a uniquely spelled view through a case-insensitive reference' {
@@ -332,5 +395,63 @@ GO
         $result.WarningCount | Should -Be 0
         $null = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
         [IO.File]::ReadAllText($latePath) | Should -BeExactly $late
+    }
+
+
+    It 'keeps trigger creation and toggles in order when one toggle shares a batch' {
+        $dump = Join-Path $TestDrive 'mixed-trigger-order'
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.Items.Table.sql' -Sql @'
+CREATE TABLE dbo.Items (Id int NOT NULL);
+GO
+CREATE TRIGGER dbo.TrItems ON dbo.Items AFTER INSERT AS SELECT 1;
+GO
+DISABLE TRIGGER dbo.TrItems ON dbo.Items;
+GO
+DISABLE TRIGGER dbo.TrItems ON dbo.Items;
+ENABLE TRIGGER dbo.TrItems ON dbo.Items;
+ALTER TABLE dbo.Items SET (LOCK_ESCALATION = TABLE);
+GO
+CREATE TRIGGER dbo.TrReport ON dbo.Items AFTER INSERT AS SELECT Id FROM dbo.ItemReport;
+GO
+'@
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'view/dbo.ItemReport.View.sql' -Sql 'CREATE VIEW dbo.ItemReport AS SELECT Id FROM dbo.Items;'
+        $result = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
+        $mainPath = Join-Path $dump 'table/dbo.Items.Table.sql'
+        $latePath = Join-Path $dump 'ref_triggers/table/dbo.Items.Table.sql'
+        $main = [IO.File]::ReadAllText($mainPath)
+        $late = [IO.File]::ReadAllText($latePath)
+        $late | Should -Match 'CREATE TRIGGER dbo.TrReport'
+        $sql = $(foreach ($line in (Get-Content -LiteralPath $result.InstallPath)) {
+                if ($line -match '^:r "([^"]+)"$') { [IO.File]::ReadAllText((Join-Path $dump $Matches[1])) }
+            }) -join [char]10
+        $statements = [regex]::Matches($sql, '(?m)^(CREATE|DISABLE|ENABLE) TRIGGER dbo\.TrItems')
+        ($statements | ForEach-Object { $_.Groups[1].Value }) -join ', ' | Should -BeExactly 'CREATE, DISABLE, DISABLE, ENABLE'
+        $null = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
+        [IO.File]::ReadAllText($mainPath) | Should -BeExactly $main
+        [IO.File]::ReadAllText($latePath) | Should -BeExactly $late
+    }
+
+
+    It 'keeps inline trigger creation before operations in an existing split package' {
+        $dump = Join-Path $TestDrive 'split-trigger-order'
+        $tablePath = 'table/dbo.Items.Table.sql'
+        $main = Write-TestSqlFile -Root $dump -RelativePath $tablePath -Sql @'
+CREATE TABLE dbo.Items (Id int NOT NULL);
+GO
+CREATE OR ALTER TRIGGER dbo.TrItems ON dbo.Items AFTER INSERT AS SELECT 1;
+GO
+DISABLE TRIGGER dbo.TrItems ON dbo.Items;
+ALTER TABLE dbo.Items SET (LOCK_ESCALATION = TABLE);
+GO
+'@
+        $late = Write-TestSqlFile -Root $dump -RelativePath "ref_triggers/$tablePath" -Sql "ENABLE TRIGGER dbo.TrItems ON dbo.Items;`nGO`n"
+        $original = [IO.File]::ReadAllText($main)
+        $result = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
+        [IO.File]::ReadAllText($main).TrimEnd() | Should -BeExactly $original.TrimEnd()
+        [IO.File]::ReadAllText($late).TrimEnd() | Should -BeExactly "ENABLE TRIGGER dbo.TrItems ON dbo.Items;`nGO"
+        $manifest = [IO.File]::ReadAllText($result.InstallPath)
+        $mainIndex = $manifest.IndexOf(":r `"$tablePath`"")
+        $mainIndex | Should -BeGreaterThan -1
+        $manifest.IndexOf(":r `"ref_triggers/$tablePath`"") | Should -BeGreaterThan $mainIndex
     }
 }

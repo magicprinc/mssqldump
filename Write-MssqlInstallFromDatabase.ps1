@@ -168,6 +168,9 @@ ORDER BY source_name, target_name
     $scriptedModules = [Collections.Generic.HashSet[int]]::new()
     $hasMemoryOptimizedDdl = $false
     $filegroupWarnings = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $declaredNames = [Collections.Generic.List[object]]::new()
+    $diagnosticContext = Get-MssqlDiagnosticContext $c
+    $diagnosticWarnings = [Collections.Generic.List[string]]::new()
     $identifier = '(?:\[(?:[^\]]|\]\])+\]|"[^"]+"|[\p{L}_][\p{L}\p{N}_@$#]*)'
     $head = "(?is)\A\s*(?:CREATE(?:\s+OR\s+ALTER)?|ALTER)\s+(?:TABLE|SCHEMA|VIEW|PROC(?:EDURE)?|TRIGGER|FUNCTION|SEQUENCE|TYPE|SYNONYM|RULE|DEFAULT|SECURITY\s+POLICY|XML\s+SCHEMA\s+COLLECTION|PARTITION\s+(?:FUNCTION|SCHEME))\s+($identifier(?:\s*\.\s*$identifier)?)"
     foreach ($batch in ($batches | ForEach-Object { Split-MssqlSmoBatch -Sql $_ -Parser $parser })) {
@@ -177,6 +180,7 @@ ORDER BY source_name, target_name
         if (!$hasMemoryOptimizedDdl) { $hasMemoryOptimizedDdl = Test-MssqlMemoryOptimizedDdl $ast }
         if (!$errors.Count) {
             foreach ($warning in (Get-MssqlPartitionFilegroupWarning $ast.Batches.Statements)) { $null = $filegroupWarnings.Add($warning) }
+            $schema = 'dbo'
             $moduleName = Get-MssqlUnqualifiedModuleName $ast
             $original = $body
             if ($body.Contains($Database, [StringComparison]::OrdinalIgnoreCase)) {
@@ -186,6 +190,7 @@ ORDER BY source_name, target_name
                 $schema = Get-MssqlSmoModuleSchema -Connection $c -Name $moduleName.Value -Sql $original -Settings $settings -ScriptedModules $scriptedModules
                 $body = $body.Insert($moduleName.StartOffset, '[' + $schema.Replace(']', ']]') + '].')
             }
+            Add-MssqlDeclaredName -Names $declaredNames -Statements $ast.Batches.Statements -DefaultSchema $schema
         } else {
             Write-Warning "Static SQL parser could not analyze a batch (line $($errors[0].Line)). The original definition is kept."
         }
@@ -194,6 +199,16 @@ ORDER BY source_name, target_name
             continue
         }
         $label = if ($body -match $head) { $Matches[1] -replace '[\[\]"]', '' }else { 'statement' }
+        if (!$errors.Count) {
+            foreach ($warning in (Get-MssqlSqlCollationWarning $ast)) { $diagnosticWarnings.Add(('{0}: {1}' -f $label, $warning)) }
+            if ($diagnosticContext.ColumnTypes.Count -and $body -match '\bJOIN\b') {
+                $visitor = [MssqlInstallSqlVisitor]::new()
+                $ast.Accept($visitor)
+                foreach ($warning in (Get-MssqlJoinTypeWarning $visitor.Joins $diagnosticContext.ColumnTypes)) {
+                    $diagnosticWarnings.Add(('{0}: {1}' -f $label, $warning))
+                }
+            }
+        }
         if (!$parts.Count -or $parts[-1].Phase -ne $batch.Phase -or $parts[-1].Label -cne $label -or $label -eq 'statement') {
             $parts.Add([pscustomobject]@{Label = $label; Phase = $batch.Phase; Batches = [Collections.Generic.List[string]]::new() })
         }
@@ -236,6 +251,11 @@ ORDER BY source_name, target_name
     $reportLines = @("Source database: $Database. SMO batches: $($batches.Count). External or explicitly database-qualified references: $($references.Count).",
         'These references come from source metadata. Parsed static self-references are shortened in the generated SQL. Review remaining references and dynamic SQL before installation.',
         'No objects from other databases were requested. The report does not imply a successful restore.') + $references + @($filegroupWarnings | Sort-Object -CaseSensitive)
+    $reportLines += @(Get-MssqlCaseDistinctNameWarning $declaredNames | ForEach-Object Text)
+    if ($diagnosticContext.Notice) { $reportLines += $diagnosticContext.Notice }
+    $databaseWarning = Get-MssqlLegacyCollationWarning $diagnosticContext.Collation
+    if ($databaseWarning) { $reportLines += "Source database: $databaseWarning" }
+    $reportLines += $diagnosticWarnings.ToArray()
     foreach ($entry in @(@{Path = $report; Lines = $reportLines }, @{Path = $install; Lines = $lines })) {
         $file = [IO.File]::Open($entry.Path, [IO.FileMode]::CreateNew)
         try { $file.Write($enc.GetBytes(($entry.Lines -join $nl) + $nl)) } finally { $file.Dispose() }

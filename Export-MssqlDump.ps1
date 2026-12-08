@@ -183,7 +183,8 @@ try {
     if ($counts['table'] + $counts['sp'] + $counts['view'] -eq 0) { throw 'Empty export; existing dump not replaced.' }
     if (!$counts['fulltext']) { $counts.Remove('fulltext') }
     if (!$counts['securitypolicy']) { $counts.Remove('securitypolicy') }
-    $install = Write-MssqlInstall -DumpPath $dest -SourceDatabase $Database -ScriptDomPath $dom -PrepareFiles
+    $diagnosticContext = Get-MssqlDiagnosticContext $c
+    $install = Write-MssqlInstall -DumpPath $dest -SourceDatabase $Database -ScriptDomPath $dom -PrepareFiles -DiagnosticContext $diagnosticContext
 
     [pscustomobject]@{Path = $stage; Counts = $counts; Install = $install.InstallPath; WarningsReport = $install.WarningsReport; PlannedSteps = $install.Planned; WarnedSteps = $install.WarningCount }
     # Keep partial output after failure so it can be inspected; it is not a complete export.

@@ -71,7 +71,9 @@ finally {
 }
 ```
 
-The installer keeps external database references. Recognized static references to the original database are shortened so they resolve in the target database. Dynamic SQL still uses the original text. Prepare a memory-optimized filegroup and container before installing a schema that uses them. Create the named filegroups for partition schemes listed in the installer report before running Install.sql.
+The installer keeps external database references. Recognized static references to the original database are shortened so they resolve in the target database. Dynamic SQL still uses the original text. Prepare a memory-optimized filegroup and container before installing a schema that uses them. Before running `Install.sql`, create the named filegroups listed in the installer report and add a data file to each. If the report lists names that differ only by case, use the source catalog collation or another collation that keeps those names distinct.
+
+Reports flag legacy collations and suggest a newer collation where a known candidate exists. Check string comparisons, sorting and unique keys before changing collation. Connected exports also report simple JOIN equalities between local columns with different resolved types.
 
 ## In CI and with coding agents
 

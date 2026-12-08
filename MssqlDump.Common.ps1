@@ -107,6 +107,44 @@ function Open-MssqlSchemaConnection {
     }
 }
 
+function Get-MssqlDiagnosticContext($Connection) {
+    $context = [pscustomobject]@{
+        Collation   = ''
+        ColumnTypes = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+        Notice      = ''
+    }
+    $command = $Connection.CreateCommand()
+    try {
+        $command.CommandTimeout = 15
+        $command.CommandText = @'
+SELECT CONVERT(nvarchar(128), DATABASEPROPERTYEX(DB_NAME(), 'Collation'));
+SELECT s.name, t.name, c.name, TYPE_NAME(c.system_type_id), c.precision, c.scale
+FROM sys.tables AS t
+JOIN sys.schemas AS s ON s.schema_id = t.schema_id
+JOIN sys.columns AS c ON c.object_id = t.object_id
+WHERE t.is_ms_shipped = 0 AND t.is_external = 0;
+'@
+        $reader = $command.ExecuteReader()
+        try {
+            if ($reader.Read() -and !$reader.IsDBNull(0)) { $context.Collation = $reader.GetString(0) }
+            $null = $reader.NextResult()
+            while ($reader.Read()) {
+                if ($reader.IsDBNull(3)) { continue }
+                $type = $reader.GetString(3)
+                if ($type -in 'decimal', 'numeric') {
+                    $type = 'decimal({0},{1})' -f $reader.GetByte(4), $reader.GetByte(5)
+                }
+                $key = [MssqlInstallSqlVisitor]::ColumnKey($reader.GetString(0), $reader.GetString(1), $reader.GetString(2))
+                $context.ColumnTypes.Add($key, $type)
+            }
+        } finally { $reader.Dispose() }
+    } catch {
+        $context.ColumnTypes.Clear()
+        $context.Notice = 'JOIN type diagnostics unavailable: could not read source column metadata.'
+    } finally { $command.Dispose() }
+    $context
+}
+
 function Test-MssqlSecurityPolicySupport($Database) {
     return [Microsoft.SqlServer.Management.Smo.SmoUtility]::IsSupportedObject(
         [Microsoft.SqlServer.Management.Smo.SecurityPolicy], $Database.ServerVersion,

@@ -211,6 +211,9 @@ try {
         Invoke-E2ESql -Database master -Query "CREATE DATABASE [$name]$collation;" | Out-Null
         if ($name -in @($source, $restored, $direct)) {
             Invoke-E2ESql -Database master -Query "ALTER DATABASE [$name] ADD FILEGROUP [FixtureArchive];" | Out-Null
+            $dataFile = Invoke-E2ESql -Database master -Query "SELECT physical_name + N'.archive.ndf' AS ArchivePath FROM sys.master_files WHERE database_id = DB_ID(N'$name') AND file_id = 1;"
+            $archivePath = $dataFile.ArchivePath.Replace("'", "''")
+            Invoke-E2ESql -Database master -Query "ALTER DATABASE [$name] ADD FILE (NAME = FixtureArchiveData, FILENAME = N'$archivePath') TO FILEGROUP [FixtureArchive];" | Out-Null
         }
     }
     $fixture = Join-Path $PSScriptRoot 'Fixture.sql'
@@ -220,7 +223,42 @@ CREATE PARTITION FUNCTION FixtureRange(int) AS RANGE RIGHT FOR VALUES (10, 20);
 GO
 CREATE PARTITION SCHEME FixtureLayout AS PARTITION FixtureRange TO ([PRIMARY], [FixtureArchive], [FixtureArchive]);
 GO
+CREATE TABLE lab.FixturePartitioned (Id int NOT NULL) ON FixtureLayout(Id);
+GO
 '@ | Out-Null
+    Invoke-E2ESql -Database $source -Query @"
+CREATE TABLE lab.JoinLeft (
+    RefId int NOT NULL,
+    SafeId int NOT NULL,
+    Amount decimal(12,2),
+    LegacyLabel varchar(20) COLLATE SQL_Latin1_General_CP1_CI_AS
+);
+CREATE TABLE lab.JoinRight (
+    RefId bigint NOT NULL,
+    SafeId int NOT NULL,
+    Amount decimal(12,3)
+);
+GO
+CREATE VIEW lab.JoinTypeWarning AS
+SELECT a.RefId FROM lab.JoinLeft AS a JOIN lab.JoinRight AS b
+ON (a.RefId = b.RefId AND (NOT (a.Amount = b.Amount) OR a.SafeId = b.SafeId));
+GO
+CREATE VIEW lab.JoinQualifiedTypeWarning AS
+SELECT lab.JoinLeft.RefId FROM lab.JoinLeft JOIN lab.JoinRight ON lab.JoinLeft.RefId = lab.JoinRight.RefId;
+GO
+CREATE VIEW lab.JoinTypeControl AS
+SELECT a.RefId FROM lab.JoinLeft AS a JOIN lab.JoinRight AS b
+ON CAST(a.RefId AS bigint) = b.RefId AND a.SafeId = b.SafeId
+WHERE a.RefId = b.RefId AND EXISTS (
+    SELECT 1 FROM lab.JoinLeft AS a JOIN lab.JoinRight AS b ON a.SafeId = b.SafeId
+    WHERE a.RefId = b.RefId
+);
+GO
+CREATE VIEW lab.JoinAliasScopeControl AS
+SELECT a.RefId FROM lab.JoinLeft AS a JOIN lab.JoinLeft AS b ON a.RefId = b.RefId
+WHERE EXISTS (SELECT 1 FROM lab.JoinLeft AS a JOIN lab.JoinRight AS b ON a.SafeId = b.SafeId);
+GO
+"@ | Out-Null
     Assert-E2EEqual -Expected 2 -Actual ([int](Invoke-E2ESql -Database $source -Query 'SELECT COUNT(*) AS Total FROM lab.Parent;').Total) -Context 'Source seed count'
     Assert-E2ETenantPolicy -Database $source
     Assert-E2ETenantRowVisibility -Database $source -TenantId 1 -ExpectedCount 1 -ExpectedName 'tenant-one'
@@ -257,6 +295,21 @@ GO
         @(Select-String -LiteralPath $report -SimpleMatch 'Required filegroup: FixtureArchive.').Count
     }
     Assert-E2EEqual -Expected '1,1' -Actual ($filegroupWarnings -join ',') -Context 'Filegroup warnings in both installer reports'
+    foreach ($report in @(
+            (Join-Path $exportArgs.OutputDirectory 'Install.warnings.txt')
+            (Join-Path $directArgs.OutputDirectory 'Install.dependencies.txt')
+        )) {
+        $reportText = [IO.File]::ReadAllText($report)
+        $joinWarnings = @($reportText -split '\r?\n' | Where-Object { $_ -like '*JOIN type mismatch:*' })
+        Assert-E2EEqual -Expected 3 -Actual $joinWarnings.Count -Context "JOIN type warnings in $([IO.Path]::GetFileName($report))"
+        if ($reportText -notmatch 'Legacy collation: SQL_Latin1_General_CP1_CI_AS' -or
+            ($joinWarnings -join ' ') -notmatch 'a\.RefId \(int\) = b\.RefId \(bigint\)' -or
+            ($joinWarnings -join ' ') -notmatch 'a\.Amount \(decimal\(12,2\)\) = b\.Amount \(decimal\(12,3\)\)' -or
+            ($joinWarnings -join ' ') -notmatch 'lab\.JoinLeft\.RefId \(int\) = lab\.JoinRight\.RefId \(bigint\)' -or
+            @($joinWarnings | Where-Object { $_ -notmatch 'Join(?:Qualified)?TypeWarning' }).Count) {
+            throw "Expected collation and JOIN details in $report."
+        }
+    }
     $failed = Join-Path $testRoot 'failed'
     Copy-Item -LiteralPath $directArgs.OutputDirectory -Destination $failed -Recurse
     $objects = Join-Path $failed 'objects'
@@ -353,6 +406,16 @@ GO
         $caseArgs.Database = $caseSource
         $caseArgs.OutputDirectory = Join-Path $testRoot 'case-export'
         & $exporter @caseArgs | Out-Null
+        $caseDirect = $caseArgs.Clone()
+        $caseDirect.OutputDirectory = Join-Path $testRoot 'case-direct'
+        & $directGenerator @caseDirect | Out-Null
+        $caseWarningCounts = foreach ($report in @(
+                (Join-Path $caseArgs.OutputDirectory 'Install.warnings.txt')
+                (Join-Path $caseDirect.OutputDirectory 'Install.dependencies.txt')
+            )) {
+            @(Select-String -LiteralPath $report -SimpleMatch 'may collide under a case-insensitive target collation').Count
+        }
+        Assert-E2EEqual -Expected '1,1' -Actual ($caseWarningCounts -join ',') -Context 'Case sensitivity warnings in both installer reports'
         $paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($file in Get-ChildItem -LiteralPath $caseArgs.OutputDirectory -Recurse -File -Filter '*.sql') {
             $relative = [IO.Path]::GetRelativePath($caseArgs.OutputDirectory, $file.FullName)
@@ -370,6 +433,10 @@ GO
         throw ($regressionErrors -join "`n")
     }
 
+    foreach ($target in @($restored, $direct)) {
+        $collation = Invoke-E2ESql -Database $target -Query "SELECT collation_name FROM sys.columns WHERE object_id=OBJECT_ID(N'lab.JoinLeft') AND name=N'LegacyLabel';"
+        Assert-E2EEqual -Expected 'SQL_Latin1_General_CP1_CI_AS' -Actual $collation.collation_name -Context "$target column collation"
+    }
     $expected = @(Get-E2ECatalog -Database $source)
     $triggerProbe = @'
 BEGIN TRY
@@ -396,6 +463,16 @@ END CATCH;
         Assert-E2EEqual -Expected 0 -Actual ([int](Invoke-E2ESql -Database $target -Query 'SELECT lab.ParentCount() AS Total;').Total) -Context "$target function binding"
         Assert-E2EEqual -Expected 0 -Actual ([int](Invoke-E2ESql -Database $target -Query 'EXEC lab.ReadParentCount;').Total) -Context "$target procedure binding"
         Assert-E2EEqual -Expected 51020 -Actual ([int](Invoke-E2ESql -Database $target -Query $triggerProbe).ErrorNumber) -Context "$target trigger behavior"
+        $partition = Invoke-E2ESql -Database $target -Query @'
+INSERT lab.FixturePartitioned VALUES (11);
+SELECT p.partition_number, fg.name AS filegroup_name
+FROM sys.partitions AS p
+JOIN sys.indexes AS i ON i.object_id = p.object_id AND i.index_id = p.index_id
+JOIN sys.destination_data_spaces AS ds ON ds.partition_scheme_id = i.data_space_id AND ds.destination_id = p.partition_number
+JOIN sys.filegroups AS fg ON fg.data_space_id = ds.data_space_id
+WHERE p.object_id = OBJECT_ID(N'lab.FixturePartitioned') AND p.index_id = 0 AND p.rows = 1;
+'@
+        Assert-E2EEqual -Expected '2/FixtureArchive' -Actual "$($partition.partition_number)/$($partition.filegroup_name)" -Context "$target write to FixtureArchive"
     }
     $viewDefinition = [string](Invoke-E2ESql -Database $restored -Query "SELECT OBJECT_DEFINITION(OBJECT_ID(N'lab.ParentNames')) AS Definition;").Definition
     if ($viewDefinition.Contains($source, [StringComparison]::OrdinalIgnoreCase)) {
