@@ -71,7 +71,7 @@ finally {
 }
 ```
 
-The installer keeps external database references. Recognized static references to the original database are shortened so they resolve in the target database. Dynamic SQL still uses the original text. Prepare a memory-optimized filegroup and container before installing a schema that uses them.
+The installer keeps external database references. Recognized static references to the original database are shortened so they resolve in the target database. Dynamic SQL still uses the original text. Prepare a memory-optimized filegroup and container before installing a schema that uses them. Create the named filegroups for partition schemes listed in the installer report before running Install.sql.
 
 ## In CI and with coding agents
 

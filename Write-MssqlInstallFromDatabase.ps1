@@ -167,6 +167,7 @@ ORDER BY source_name, target_name
     $settings = [Collections.Generic.List[string]]::new()
     $scriptedModules = [Collections.Generic.HashSet[int]]::new()
     $hasMemoryOptimizedDdl = $false
+    $filegroupWarnings = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $identifier = '(?:\[(?:[^\]]|\]\])+\]|"[^"]+"|[\p{L}_][\p{L}\p{N}_@$#]*)'
     $head = "(?is)\A\s*(?:CREATE(?:\s+OR\s+ALTER)?|ALTER)\s+(?:TABLE|SCHEMA|VIEW|PROC(?:EDURE)?|TRIGGER|FUNCTION|SEQUENCE|TYPE|SYNONYM|RULE|DEFAULT|SECURITY\s+POLICY|XML\s+SCHEMA\s+COLLECTION|PARTITION\s+(?:FUNCTION|SCHEME))\s+($identifier(?:\s*\.\s*$identifier)?)"
     foreach ($batch in ($batches | ForEach-Object { Split-MssqlSmoBatch -Sql $_ -Parser $parser })) {
@@ -175,6 +176,7 @@ ORDER BY source_name, target_name
         $ast = Read-MssqlInstallSql -Sql $body -Parser $parser -Errors ([ref]$errors)
         if (!$hasMemoryOptimizedDdl) { $hasMemoryOptimizedDdl = Test-MssqlMemoryOptimizedDdl $ast }
         if (!$errors.Count) {
+            foreach ($warning in (Get-MssqlPartitionFilegroupWarning $ast.Batches.Statements)) { $null = $filegroupWarnings.Add($warning) }
             $moduleName = Get-MssqlUnqualifiedModuleName $ast
             $original = $body
             if ($body.Contains($Database, [StringComparison]::OrdinalIgnoreCase)) {
@@ -233,7 +235,7 @@ ORDER BY source_name, target_name
     $report = Join-Path $dest 'Install.dependencies.txt'
     $reportLines = @("Source database: $Database. SMO batches: $($batches.Count). External or explicitly database-qualified references: $($references.Count).",
         'These references come from source metadata. Parsed static self-references are shortened in the generated SQL. Review remaining references and dynamic SQL before installation.',
-        'No objects from other databases were requested. The report does not imply a successful restore.') + $references
+        'No objects from other databases were requested. The report does not imply a successful restore.') + $references + @($filegroupWarnings | Sort-Object -CaseSensitive)
     foreach ($entry in @(@{Path = $report; Lines = $reportLines }, @{Path = $install; Lines = $lines })) {
         $file = [IO.File]::Open($entry.Path, [IO.FileMode]::CreateNew)
         try { $file.Write($enc.GetBytes(($entry.Lines -join $nl) + $nl)) } finally { $file.Dispose() }

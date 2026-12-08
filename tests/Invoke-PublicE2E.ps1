@@ -209,9 +209,18 @@ try {
         $created.Add($name)
         $collation = if ($name -in @($caseSource, $caseTarget)) { ' COLLATE Latin1_General_100_CS_AS' } else { '' }
         Invoke-E2ESql -Database master -Query "CREATE DATABASE [$name]$collation;" | Out-Null
+        if ($name -in @($source, $restored, $direct)) {
+            Invoke-E2ESql -Database master -Query "ALTER DATABASE [$name] ADD FILEGROUP [FixtureArchive];" | Out-Null
+        }
     }
     $fixture = Join-Path $PSScriptRoot 'Fixture.sql'
     Invoke-E2ESql -Database $source -InputFile $fixture -Variable @("SourceDatabase=$source") | Out-Null
+    Invoke-E2ESql -Database $source -Query @'
+CREATE PARTITION FUNCTION FixtureRange(int) AS RANGE RIGHT FOR VALUES (10, 20);
+GO
+CREATE PARTITION SCHEME FixtureLayout AS PARTITION FixtureRange TO ([PRIMARY], [FixtureArchive], [FixtureArchive]);
+GO
+'@ | Out-Null
     Assert-E2EEqual -Expected 2 -Actual ([int](Invoke-E2ESql -Database $source -Query 'SELECT COUNT(*) AS Total FROM lab.Parent;').Total) -Context 'Source seed count'
     Assert-E2ETenantPolicy -Database $source
     Assert-E2ETenantRowVisibility -Database $source -TenantId 1 -ExpectedCount 1 -ExpectedName 'tenant-one'
@@ -241,6 +250,13 @@ try {
         $directArgs.TrustServerCertificate = $true
     }
     & $directGenerator @directArgs | Out-Null
+    $filegroupWarnings = foreach ($report in @(
+            (Join-Path $exportArgs.OutputDirectory 'Install.warnings.txt')
+            (Join-Path $directArgs.OutputDirectory 'Install.dependencies.txt')
+        )) {
+        @(Select-String -LiteralPath $report -SimpleMatch 'Required filegroup: FixtureArchive.').Count
+    }
+    Assert-E2EEqual -Expected '1,1' -Actual ($filegroupWarnings -join ',') -Context 'Filegroup warnings in both installer reports'
     $failed = Join-Path $testRoot 'failed'
     Copy-Item -LiteralPath $directArgs.OutputDirectory -Destination $failed -Recurse
     $objects = Join-Path $failed 'objects'

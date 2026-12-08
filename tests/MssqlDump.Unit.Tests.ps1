@@ -63,6 +63,19 @@ END;
         $result.PortableSelfReferences | Should -BeTrue
     }
 
+    It 'reports a named partition filegroup once and leaves the scheme intact' {
+        $dump = Join-Path $TestDrive 'partition-filegroups'
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'partition/FixtureRange.PartitionFunction.sql' -Sql 'CREATE PARTITION FUNCTION FixtureRange(int) AS RANGE RIGHT FOR VALUES (10, 20);'
+        $sql = 'CREATE PARTITION SCHEME FixtureLayout AS PARTITION FixtureRange TO ([PRIMARY], [FixtureArchive], [FixtureArchive]);'
+        $scheme = Write-TestSqlFile -Root $dump -RelativePath 'partition/FixtureLayout.PartitionScheme.sql' -Sql $sql
+
+        $result = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
+
+        @(Select-String -LiteralPath $result.WarningsReport -SimpleMatch 'Required filegroup: FixtureArchive.').Count | Should -Be 1
+        (Select-String -LiteralPath $result.WarningsReport -SimpleMatch 'Required filegroup: PRIMARY.' -Quiet) | Should -BeFalse
+        [IO.File]::ReadAllText($scheme) | Should -BeExactly $sql
+    }
+
     It 'plans foreign keys after both tables and keeps full-text work after commit' {
         $dump = Join-Path $TestDrive 'ordering'
         $null = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.Child.sql' -Sql @'

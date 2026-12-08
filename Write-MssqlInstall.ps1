@@ -24,6 +24,16 @@ function Get-MssqlFullTextPhase([string]$StatementType) {
     }
 }
 
+function Get-MssqlPartitionFilegroupWarning($Statements) {
+    foreach ($statement in $Statements) {
+        if ($statement -is [Microsoft.SqlServer.TransactSql.ScriptDom.CreatePartitionSchemeStatement]) {
+            foreach ($filegroup in $statement.FileGroups) {
+                if ($filegroup.Value -ine 'PRIMARY') { "Required filegroup: $($filegroup.Value)." }
+            }
+        }
+    }
+}
+
 function Test-MssqlMemoryOptimizedDdl($Ast) {
     foreach ($stmt in $Ast.Batches.Statements) {
         if ($stmt -is [Microsoft.SqlServer.TransactSql.ScriptDom.CreateTableStatement] -or
@@ -480,6 +490,7 @@ function Write-MssqlInstall {
         }
     }
     if (!$nodes.Count) { throw 'No SQL object files were found.' }
+    $filegroupWarnings = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     # Build the dependency graph after collecting all objects.
     foreach ($n in $nodes) {
         if ($n.Schema -and $n.Schema -notin $defaultSchemas) {
@@ -491,6 +502,9 @@ function Write-MssqlInstall {
         $visitor = [MssqlInstallReferenceVisitor]::new()
         foreach ($batch in $n.Batches) {
             $batch.Ast.Accept($visitor)
+            foreach ($warning in (Get-MssqlPartitionFilegroupWarning $batch.Ast.Statements)) {
+                if ($filegroupWarnings.Add($warning)) { $n.Issues.Add($warning) | Out-Null }
+            }
             foreach ($stmt in $batch.Ast.Statements) {
                 $options = @()
                 $catalog = $null
