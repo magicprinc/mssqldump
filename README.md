@@ -4,7 +4,6 @@
 [![PowerShell](https://img.shields.io/badge/PowerShell-7.3%2B-5391FE?logo=powershell)](https://github.com/PowerShell/PowerShell)
 [![PowerShell lint](https://img.shields.io/badge/PowerShell%20lint-PSScriptAnalyzer-5391FE)](build.ps1)
 [![Secret scan](https://img.shields.io/badge/Secret%20scan-Gitleaks-5C466F)](.github/workflows/ci.yml)
-[![Coverage](https://codecov.io/gh/magicprinc/mssqldump/branch/main/graph/badge.svg)](https://codecov.io/gh/magicprinc/mssqldump)
 [![zizmor](https://github.com/magicprinc/mssqldump/actions/workflows/zizmor.yml/badge.svg?branch=main)](https://github.com/magicprinc/mssqldump/actions/workflows/zizmor.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/magicprinc/mssqldump/badge)](https://scorecard.dev/viewer/?uri=github.com/magicprinc/mssqldump)
 [![MIT license](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
