@@ -234,4 +234,90 @@ ALTER TABLE [dbo].[Link] ADD CONSTRAINT [FK_Link_Child] FOREIGN KEY ([ChildId]) 
         } | Should -Throw '*Cannot enumerate the view folder*'
         [IO.File]::ReadAllText($original.InstallPath) | Should -BeExactly $before
     }
+
+    It 'preserves INSERT EXEC WITH RECOMPILE while ordering its referenced procedure' {
+        $dump = Join-Path $TestDrive 'insert-exec-recompile'
+        $consumer = Write-TestSqlFile -Root $dump -RelativePath 'sp/dbo.AConsumer.StoredProcedure.sql' -Sql @'
+CREATE PROCEDURE [dbo].[AConsumer] AS
+BEGIN
+    DECLARE @captured TABLE (Id int);
+    INSERT INTO @captured EXEC [SourceSample].[dbo].[ZProducer] WITH /*hint*/ RECOMPILE;
+END;
+GO
+'@
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'sp/dbo.ZProducer.StoredProcedure.sql' -Sql @'
+CREATE PROCEDURE [dbo].[ZProducer] AS SELECT 1 AS Id;
+GO
+'@
+        $expected = @'
+CREATE PROCEDURE [dbo].[AConsumer] AS
+BEGIN
+    DECLARE @captured TABLE (Id int);
+    INSERT INTO @captured EXEC [dbo].[ZProducer] WITH /*hint*/ RECOMPILE;
+END;
+GO
+'@
+        $result = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'SourceSample' -ScriptDomPath $scriptDomPath -PrepareFiles
+        [IO.File]::ReadAllText($consumer).TrimEnd() | Should -BeExactly $expected.TrimEnd()
+        $result.WarningCount | Should -Be 0
+        $install = [IO.File]::ReadAllText($result.InstallPath).Replace('\', '/')
+        $producer = $install.IndexOf('sp/dbo.ZProducer.StoredProcedure.sql')
+        $consumerIndex = $install.IndexOf('sp/dbo.AConsumer.StoredProcedure.sql')
+        $producer | Should -BeGreaterThan -1
+        $consumerIndex | Should -BeGreaterThan $producer
+    }
+
+    It 'accepts LOCK_ESCALATION and the system OLE error procedure without warnings' {
+        $dump = Join-Path $TestDrive 'common-schema-operations'
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.Items.Table.sql' -Sql @'
+CREATE TABLE dbo.Items (Id int NOT NULL);
+GO
+ALTER TABLE dbo.Items SET (LOCK_ESCALATION = TABLE);
+GO
+'@
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'sp/dbo.UseOle.StoredProcedure.sql' -Sql @'
+CREATE PROCEDURE dbo.UseOle AS
+BEGIN
+    EXEC dbo.sp_OAGetErrorInfo 1;
+END;
+GO
+'@
+        $plan = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PlanOnly
+        $plan.WarningCount | Should -Be 0
+    }
+
+    It 'orders a real view named like the OLE system procedure before its consumer' {
+        $dump = Join-Path $TestDrive 'ole-named-view'
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'view/dbo.A.View.sql' -Sql 'CREATE VIEW dbo.A AS SELECT Id FROM dbo.sp_OAGetErrorInfo;'
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'view/dbo.sp_OAGetErrorInfo.View.sql' -Sql 'CREATE VIEW dbo.sp_OAGetErrorInfo AS SELECT 1 AS Id;'
+        $plan = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PlanOnly
+        $order = @($plan.Ordered -replace '\\', '/')
+        $dependency = [array]::IndexOf($order, 'view/dbo.sp_OAGetErrorInfo.View.sql#main')
+        $dependency | Should -BeGreaterThan -1
+        [array]::IndexOf($order, 'view/dbo.A.View.sql#main') | Should -BeGreaterThan $dependency
+    }
+
+    It 'creates a table trigger before enabling it in a later batch' {
+        $dump = Join-Path $TestDrive 'enable-trigger-order'
+        $tablePath = 'table/dbo.Items.Table.sql'
+        $triggerPath = "ref_triggers/$tablePath"
+        $null = Write-TestSqlFile -Root $dump -RelativePath $tablePath -Sql @'
+CREATE TABLE dbo.Items (Id int NOT NULL);
+GO
+CREATE TRIGGER dbo.TrItems ON dbo.Items AFTER INSERT AS SELECT 1;
+GO
+ENABLE TRIGGER dbo.TrItems ON dbo.Items;
+GO
+'@
+        $result = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
+        $main = [IO.File]::ReadAllText((Join-Path $dump $tablePath))
+        $latePath = Join-Path $dump $triggerPath
+        $late = [IO.File]::ReadAllText($latePath)
+        $main | Should -Not -Match 'ENABLE TRIGGER'
+        $late.IndexOf('CREATE TRIGGER') | Should -BeGreaterThan -1
+        $late.IndexOf('ENABLE TRIGGER') | Should -BeGreaterThan $late.IndexOf('CREATE TRIGGER')
+        $result.WarningCount | Should -Be 0
+        $null = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
+        [IO.File]::ReadAllText($latePath) | Should -BeExactly $late
+    }
 }

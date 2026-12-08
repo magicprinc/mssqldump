@@ -63,7 +63,7 @@ public sealed class MssqlInstallReferenceVisitor : TSqlFragmentVisitor {
      "sysname", "geometry", "geography", "hierarchyid"
  };
  private static readonly HashSet<string> OleProcedures = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase) {
-     "sp_OACreate", "sp_OADestroy", "sp_OAGetProperty", "sp_OAMethod"
+     "sp_OACreate", "sp_OADestroy", "sp_OAGetProperty", "sp_OAMethod", "sp_OAGetErrorInfo"
  };
  public readonly List<SchemaObjectName> Names = new List<SchemaObjectName>();
  public readonly List<SchemaObjectName> RequiredNames = new List<SchemaObjectName>();
@@ -90,8 +90,13 @@ public sealed class MssqlInstallReferenceVisitor : TSqlFragmentVisitor {
  public override void ExplicitVisit(NamedTableReference n) { RequiredNames.Add(n.SchemaObject); if(n.Alias != null) Aliases.Add(n.Alias.Value); base.ExplicitVisit(n); }
  public override void ExplicitVisit(QueryDerivedTable n) { if(n.Alias != null) Aliases.Add(n.Alias.Value); base.ExplicitVisit(n); }
  public override void ExplicitVisit(ProcedureReference n) {
-     if (n.Name != null && (n.Name.Identifiers.Count != 1 || !OleProcedures.Contains(n.Name.BaseIdentifier.Value))) {
-         RequiredNames.Add(n.Name);
+     if (n.Name != null) {
+         var parts = n.Name.Identifiers;
+         var name = n.Name.BaseIdentifier.Value;
+         bool systemOle = parts.Count == 1 && OleProcedures.Contains(name);
+         bool dboOleError = parts.Count == 2 && parts[0].Value.Equals("dbo", System.StringComparison.OrdinalIgnoreCase) &&
+             name.Equals("sp_OAGetErrorInfo", System.StringComparison.OrdinalIgnoreCase);
+         if (!systemOle && !dboOleError) RequiredNames.Add(n.Name);
      }
      base.ExplicitVisit(n);
  }
@@ -421,7 +426,7 @@ function Write-MssqlInstall {
                             $kind = $stmt.GetType().Name
                             if ($kind -eq 'CreatePartitionFunctionStatement') { $main.Rank = $rank['partition'] - 1 }
                             $ftPhase = Get-MssqlFullTextPhase $kind
-                            $allowed = '^(Create(Schema|Table|Procedure|Function|View|Trigger|Index|XmlIndex|SpatialIndex|ColumnStoreIndex|Sequence|Rule|Default|Synonym|XmlSchemaCollection|PartitionFunction|PartitionScheme|TypeTable|TypeUddt|TypeUdt|SecurityPolicy)|AlterSecurityPolicy|AlterTable(AddTableElement|ConstraintModification|TriggerModification|AlterColumn)|PredicateSet|AlterAuthorization|Execute)Statement$'
+                            $allowed = '^(Create(Schema|Table|Procedure|Function|View|Trigger|Index|XmlIndex|SpatialIndex|ColumnStoreIndex|Sequence|Rule|Default|Synonym|XmlSchemaCollection|PartitionFunction|PartitionScheme|TypeTable|TypeUddt|TypeUdt|SecurityPolicy)|AlterSecurityPolicy|AlterTable(AddTableElement|ConstraintModification|TriggerModification|AlterColumn|Set)|EnableDisableTrigger|PredicateSet|AlterAuthorization|Execute)Statement$'
                             if ($kind -notmatch $allowed -and !$ftPhase) {
                                 $main.Issues.Add("Unclassified schema statement: $kind.") | Out-Null
                             }
@@ -437,7 +442,7 @@ function Write-MssqlInstall {
                             elseif ($ftPhase -eq 2) { 'fulltext' }
                             elseif ($kind -eq 'AlterTableAddTableElementStatement' -and @($stmt.Definition.TableConstraints | Where-Object { $_ -is [Microsoft.SqlServer.TransactSql.ScriptDom.ForeignKeyConstraintDefinition] }).Count) { 'keys' }
                             elseif ($kind -eq 'AlterTableConstraintModificationStatement') { 'keys' }
-                            elseif ($kind -in @('CreateTriggerStatement', 'AlterTableTriggerModificationStatement') -and $folder -in @('table', 'view')) { 'triggers' }
+                            elseif ($kind -in @('CreateTriggerStatement', 'AlterTableTriggerModificationStatement', 'EnableDisableTriggerStatement') -and $folder -in @('table', 'view')) { 'triggers' }
                             elseif ($kind -eq 'ExecuteStatement') { 'properties' }
                             else { 'main' }
                         }) | Sort-Object -Unique)
