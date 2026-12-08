@@ -12,7 +12,7 @@
 
 ## Export a schema
 
-Open PowerShell 7.3 or later in the checkout and install Microsoft's SqlServer module.
+Download the source ZIP from the [latest release](https://github.com/magicprinc/mssqldump/releases/latest) and extract it, or clone this repository. Open PowerShell 7.3 or later in that folder and install Microsoft's SqlServer module.
 
 ```powershell
 Install-Module SqlServer -RequiredVersion 22.4.5.1 -Scope CurrentUser
@@ -28,11 +28,13 @@ $login = Get-Credential
 
 On Windows, omit `-Credential` to connect with your Windows account. Use `-LocalWindowsAuth` for the default local SQL Server instance. The default output is `./mssqldump/<Database>`. Run `Get-Command ./Export-MssqlDump.ps1 -Syntax` to see valid parameter sets.
 
+On success, the exporter returns `Path`, `Install`, and `WarningsReport`. If the command fails, treat any files it left behind as incomplete and retry in a new empty folder.
+
 Keep the whole output folder. `Install.sql` includes the object files by relative path, and `Install.warnings.txt` lists unresolved or external references and parsing warnings.
 
 ## Save a connection profile
 
-Run the wizard from the checkout. It checks the connection and schema access before saving. Add -WhatIf to run the check without saving.
+Run the wizard from the project folder. It checks the connection and schema access before saving. Add `-WhatIf` to run the check without saving.
 
 ```powershell
 ./New-MssqlDumpProfile.ps1
