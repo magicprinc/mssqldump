@@ -50,15 +50,15 @@ function Get-MssqlLegacyCollationWarning([string]$Name, [int]$Line) {
 }
 
 function Get-MssqlSqlCollationWarning($Ast) {
-    foreach ($token in [MssqlInstallSqlVisitor]::CollationTokens($Ast)) {
+    foreach ($token in [MssqlInstallAstVisitor]::CollationTokens($Ast)) {
         Get-MssqlLegacyCollationWarning -Name $token.Text.Trim([char[]]'[]"') -Line $token.Line
     }
 }
 
-function Get-MssqlJoinTypeWarning($Joins, $ColumnTypes) {
+function Get-MssqlJoinTypeWarning($Joins, $ColumnTypes, [string]$SourceDatabase) {
     if (!$ColumnTypes -or !$ColumnTypes.Count) { return }
     foreach ($join in $Joins) {
-        [MssqlInstallSqlVisitor]::JoinTypeWarnings($join, $ColumnTypes)
+        [MssqlInstallAstVisitor]::JoinTypeWarnings($join, $ColumnTypes, $SourceDatabase)
     }
 }
 
@@ -124,13 +124,13 @@ function Get-MssqlInstallPreamble([bool]$MemoryOptimized) {
 
 # Load the SQL parser once per PowerShell session.
 function Initialize-MssqlInstallParser([string]$ScriptDomPath) {
-    if ('MssqlInstallSqlVisitor' -as [type]) { return }
+    if ('MssqlInstallAstVisitor' -as [type]) { return }
     Add-Type -LiteralPath $ScriptDomPath
     Add-Type -ReferencedAssemblies @($ScriptDomPath, (Join-Path $PSHOME 'ref\System.Collections.dll')) -CompilerOptions '/nowarn:1701' -TypeDefinition @'
 using System.Collections.Generic;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
 // Collect references, CTE names, aliases and qualified function names.
-public sealed class MssqlInstallSqlVisitor : TSqlFragmentVisitor {
+public sealed class MssqlInstallAstVisitor : TSqlFragmentVisitor {
  private static readonly HashSet<string> SystemTypes = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase) {
      "sysname", "geometry", "geography", "hierarchyid"
  };
@@ -160,21 +160,25 @@ public sealed class MssqlInstallSqlVisitor : TSqlFragmentVisitor {
  public static string ColumnKey(string schema, string table, string column) {
      return QuoteIdentifier(schema) + "." + QuoteIdentifier(table) + "." + QuoteIdentifier(column);
  }
- private static void AddJoinAlias(TableReference reference, Dictionary<string, NamedTableReference> aliases) {
+ private static void AddJoinAlias(TableReference reference, Dictionary<string, NamedTableReference> aliases, string sourceDatabase) {
      if (reference is JoinTableReference nested) {
-         AddJoinAlias(nested.FirstTableReference, aliases);
-         AddJoinAlias(nested.SecondTableReference, aliases);
+         AddJoinAlias(nested.FirstTableReference, aliases, sourceDatabase);
+         AddJoinAlias(nested.SecondTableReference, aliases, sourceDatabase);
          return;
      }
      if (reference is JoinParenthesisTableReference parenthesized) {
-         AddJoinAlias(parenthesized.Join, aliases);
+         AddJoinAlias(parenthesized.Join, aliases, sourceDatabase);
          return;
      }
      var named = reference as NamedTableReference;
      var aliased = reference as TableReferenceWithAlias;
      string spelling = aliased?.Alias?.Value ?? named?.SchemaObject?.BaseIdentifier?.Value;
      if (spelling == null) return;
-     aliases[spelling] = !aliases.ContainsKey(spelling) && named?.SchemaObject?.Identifiers.Count == 2 ? named : null;
+     var name = named?.SchemaObject;
+     bool local = name?.Identifiers.Count == 2 ||
+         (name?.Identifiers.Count == 3 && !string.IsNullOrEmpty(name.SchemaIdentifier?.Value) &&
+          string.Equals(name.DatabaseIdentifier?.Value, sourceDatabase, System.StringComparison.OrdinalIgnoreCase));
+     aliases[spelling] = !aliases.ContainsKey(spelling) && local ? named : null;
  }
  private static IEnumerable<BooleanComparisonExpression> JoinEqualities(BooleanExpression expression) {
      if (expression is BooleanComparisonExpression comparison && comparison.ComparisonType == BooleanComparisonType.Equals) {
@@ -189,26 +193,28 @@ public sealed class MssqlInstallSqlVisitor : TSqlFragmentVisitor {
      }
  }
  private static string JoinColumnType(ScalarExpression operand, Dictionary<string, NamedTableReference> aliases,
-                                      Dictionary<string, string> columnTypes, out string reference) {
+                                      Dictionary<string, string> columnTypes, string sourceDatabase, out string reference) {
      reference = null;
      var parts = (operand as ColumnReferenceExpression)?.MultiPartIdentifier?.Identifiers;
-     if (parts == null || parts.Count < 2 || parts.Count > 3) return null;
+     if (parts == null || parts.Count < 2 || parts.Count > 4) return null;
+     if (parts.Count == 4 && !string.Equals(parts[0].Value, sourceDatabase, System.StringComparison.OrdinalIgnoreCase)) return null;
      int qualifier = parts.Count - 2;
      if (!aliases.TryGetValue(parts[qualifier].Value, out var table) || table == null) return null;
      var name = table.SchemaObject;
-     if (qualifier == 1 && (table.Alias != null || parts[0].Value != name.SchemaIdentifier.Value || parts[1].Value != name.BaseIdentifier.Value)) return null;
+     if (qualifier > 0 && (table.Alias != null || parts[qualifier - 1].Value != name.SchemaIdentifier.Value ||
+                          parts[qualifier].Value != name.BaseIdentifier.Value)) return null;
      string column = parts[qualifier + 1].Value;
      reference = parts[qualifier].Value + "." + column;
-     if (qualifier == 1) reference = parts[0].Value + "." + reference;
+     if (qualifier > 0) reference = parts[qualifier - 1].Value + "." + reference;
      string key = ColumnKey(name.SchemaIdentifier.Value, name.BaseIdentifier.Value, column);
      return columnTypes.TryGetValue(key, out var type) ? type : null;
  }
- public static IEnumerable<string> JoinTypeWarnings(QualifiedJoin join, Dictionary<string, string> columnTypes) {
+ public static IEnumerable<string> JoinTypeWarnings(QualifiedJoin join, Dictionary<string, string> columnTypes, string sourceDatabase) {
      var aliases = new Dictionary<string, NamedTableReference>(System.StringComparer.Ordinal);
-     AddJoinAlias(join, aliases);
+     AddJoinAlias(join, aliases, sourceDatabase);
      foreach (var equality in JoinEqualities(join.SearchCondition)) {
-         string left = JoinColumnType(equality.FirstExpression, aliases, columnTypes, out var leftColumn);
-         string right = JoinColumnType(equality.SecondExpression, aliases, columnTypes, out var rightColumn);
+         string left = JoinColumnType(equality.FirstExpression, aliases, columnTypes, sourceDatabase, out var leftColumn);
+         string right = JoinColumnType(equality.SecondExpression, aliases, columnTypes, sourceDatabase, out var rightColumn);
          if (left != null && right != null && left != right) {
              yield return $"JOIN type mismatch: {leftColumn} ({left}) = {rightColumn} ({right}) at line {equality.StartLine}. SQL Server may convert a column implicitly.";
          }
@@ -286,7 +292,7 @@ function Read-MssqlInstallSql([string]$Sql, $Parser, [ref]$Errors) {
     $remaining = $null
     $candidate = $Parser.Parse([IO.StringReader]::new($analysis), [ref]$remaining)
     if ($remaining.Count) { return $ast }
-    $visitor = [MssqlInstallSqlVisitor]::new()
+    $visitor = [MssqlInstallAstVisitor]::new()
     $candidate.Accept($visitor)
     foreach ($execution in $visitor.InsertExecutions) {
         $null = $expectedEnds.Remove($execution.StartOffset + $execution.FragmentLength)
@@ -308,7 +314,7 @@ function Get-MssqlUnqualifiedModuleName($Ast) {
 }
 
 function Convert-MssqlSelfReferenceText([string]$Sql, $Ast, [int]$Origin, [string]$SourceDatabase) {
-    $visitor = [MssqlInstallSqlVisitor]::new()
+    $visitor = [MssqlInstallAstVisitor]::new()
     $Ast.Accept($visitor)
     $prefixes = @(
         foreach ($reference in $visitor.Names) {
@@ -670,7 +676,7 @@ function Write-MssqlInstall {
             else { $n.Issues.Add("Missing schema declaration: $($n.Schema).") | Out-Null }
         }
         # Read references from the SQL syntax tree, not similar words in comments.
-        $visitor = [MssqlInstallSqlVisitor]::new()
+        $visitor = [MssqlInstallAstVisitor]::new()
         foreach ($batch in $n.Batches) {
             $batch.Ast.Accept($visitor)
             Add-MssqlDeclaredName -Names $declaredNames -Statements $batch.Ast.Statements -DefaultSchema $n.Schema -Step $n
@@ -704,7 +710,7 @@ function Write-MssqlInstall {
             }
         }
         if ($DiagnosticContext) {
-            foreach ($warning in (Get-MssqlJoinTypeWarning $visitor.Joins $DiagnosticContext.ColumnTypes)) { $n.Issues.Add($warning) | Out-Null }
+            foreach ($warning in (Get-MssqlJoinTypeWarning -Joins $visitor.Joins -ColumnTypes $DiagnosticContext.ColumnTypes -SourceDatabase $SourceDatabase)) { $n.Issues.Add($warning) | Out-Null }
         }
         foreach ($remote in $visitor.Remote) { $n.Issues.Add("External prerequisite: $remote.") | Out-Null }
         $refs = [Collections.Generic.List[object]]::new()

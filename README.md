@@ -94,3 +94,7 @@ Put [Gitleaks](https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1) on `PA
 This runs static checks and Pester unit tests. GitHub Actions also pulls Microsoft SQL Server Developer for a round trip with a synthetic fixture. To run the same round trip against a disposable test instance, use `./build.ps1 -Integration -Server <server>` and give it the credentials of that instance if needed.
 
 The separate profile round trip is in tests/Invoke-ProfileE2E.ps1. Run it in a fresh disposable Linux PowerShell container sharing the network of a disposable SQL Server container. Pass the test server password through MSSQL_SA_PASSWORD and remove both containers afterwards.
+
+## Friends of the project
+
+[SQLExtended](https://github.com/jamtheradar/SQLExtended) by [jamtheradar](https://github.com/jamtheradar) exports SQL Server schemas from SSMS. We're comparing per-object exports in [issue #21](https://github.com/jamtheradar/SQLExtended/issues/21).

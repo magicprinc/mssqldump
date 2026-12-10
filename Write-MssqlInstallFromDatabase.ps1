@@ -202,9 +202,9 @@ ORDER BY source_name, target_name
         if (!$errors.Count) {
             foreach ($warning in (Get-MssqlSqlCollationWarning $ast)) { $diagnosticWarnings.Add(('{0}: {1}' -f $label, $warning)) }
             if ($diagnosticContext.ColumnTypes.Count -and $body -match '\bJOIN\b') {
-                $visitor = [MssqlInstallSqlVisitor]::new()
+                $visitor = [MssqlInstallAstVisitor]::new()
                 $ast.Accept($visitor)
-                foreach ($warning in (Get-MssqlJoinTypeWarning $visitor.Joins $diagnosticContext.ColumnTypes)) {
+                foreach ($warning in (Get-MssqlJoinTypeWarning -Joins $visitor.Joins -ColumnTypes $diagnosticContext.ColumnTypes -SourceDatabase $Database)) {
                     $diagnosticWarnings.Add(('{0}: {1}' -f $label, $warning))
                 }
             }

@@ -454,4 +454,29 @@ GO
         $mainIndex | Should -BeGreaterThan -1
         $manifest.IndexOf(":r `"ref_triggers/$tablePath`"") | Should -BeGreaterThan $mainIndex
     }
+
+
+    It 'handles <CaseName> in JOIN type diagnostics' -ForEach @(
+        @{ CaseName = 'aliased tables in the source database'; FromClause = 'SourceSample.dbo.JoinLeft AS a JOIN SourceSample.dbo.JoinRight AS b ON a.Id = b.Id'; Expected = 1 }
+        @{ CaseName = 'four-part columns in the source database'; FromClause = 'SourceSample.dbo.JoinLeft JOIN SourceSample.dbo.JoinRight ON SourceSample.dbo.JoinLeft.Id = SourceSample.dbo.JoinRight.Id'; Expected = 1 }
+        @{ CaseName = 'a similarly named table in another database'; FromClause = 'OtherDb.dbo.JoinLeft AS a JOIN SourceSample.dbo.JoinRight AS b ON a.Id = b.Id'; Expected = 0 }
+    ) {
+        $dump = Join-Path $TestDrive 'qualified-joins'
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.JoinLeft.Table.sql' -Sql 'CREATE TABLE dbo.JoinLeft (Id int NOT NULL);'
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.JoinRight.Table.sql' -Sql 'CREATE TABLE dbo.JoinRight (Id bigint NOT NULL);'
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'sp/dbo.JoinProbe.StoredProcedure.sql' -Sql "CREATE PROCEDURE dbo.JoinProbe AS SELECT 1 FROM $FromClause;"
+        Initialize-MssqlInstallParser $scriptDomPath
+        $types = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+        $types.Add('[dbo].[JoinLeft].[Id]', 'int')
+        $types.Add('[dbo].[JoinRight].[Id]', 'bigint')
+        $context = [pscustomobject]@{ Collation = ''; ColumnTypes = $types; Notice = '' }
+
+        $plan = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'SourceSample' -ScriptDomPath $scriptDomPath -DiagnosticContext $context -PlanOnly
+        $warnings = @($plan.Warnings.Issues | Where-Object { $_ -like 'JOIN type mismatch:*' })
+
+        $warnings.Count | Should -Be $Expected
+        if ($Expected) {
+            $warnings[0] | Should -Match '\(int\) = .+ \(bigint\)'
+        }
+    }
 }

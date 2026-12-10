@@ -240,11 +240,12 @@ CREATE TABLE lab.JoinRight (
 );
 GO
 CREATE VIEW lab.JoinTypeWarning AS
-SELECT a.RefId FROM lab.JoinLeft AS a JOIN lab.JoinRight AS b
+SELECT a.RefId FROM [$source].lab.JoinLeft AS a JOIN [$source].lab.JoinRight AS b
 ON (a.RefId = b.RefId AND (NOT (a.Amount = b.Amount) OR a.SafeId = b.SafeId));
 GO
 CREATE VIEW lab.JoinQualifiedTypeWarning AS
-SELECT lab.JoinLeft.RefId FROM lab.JoinLeft JOIN lab.JoinRight ON lab.JoinLeft.RefId = lab.JoinRight.RefId;
+SELECT [$source].lab.JoinLeft.RefId FROM [$source].lab.JoinLeft JOIN [$source].lab.JoinRight
+ON [$source].lab.JoinLeft.RefId = [$source].lab.JoinRight.RefId;
 GO
 CREATE VIEW lab.JoinTypeControl AS
 SELECT a.RefId FROM lab.JoinLeft AS a JOIN lab.JoinRight AS b

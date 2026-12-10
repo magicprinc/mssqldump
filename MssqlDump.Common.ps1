@@ -134,7 +134,7 @@ WHERE t.is_ms_shipped = 0 AND t.is_external = 0;
                 if ($type -in 'decimal', 'numeric') {
                     $type = 'decimal({0},{1})' -f $reader.GetByte(4), $reader.GetByte(5)
                 }
-                $key = [MssqlInstallSqlVisitor]::ColumnKey($reader.GetString(0), $reader.GetString(1), $reader.GetString(2))
+                $key = [MssqlInstallAstVisitor]::ColumnKey($reader.GetString(0), $reader.GetString(1), $reader.GetString(2))
                 $context.ColumnTypes.Add($key, $type)
             }
         } finally { $reader.Dispose() }
