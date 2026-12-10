@@ -28,9 +28,11 @@ $suffix = [guid]::NewGuid().ToString('N').Substring(0, 16)
 $source = 'mssqldump_e2e_' + $suffix + '_source'
 $restored = 'mssqldump_e2e_' + $suffix + '_restored'
 $direct = 'mssqldump_e2e_' + $suffix + '_direct'
+$transactionSource = 'mssqldump_e2e_' + $suffix + '_transaction_source'
 $caseSource = 'mssqldump_e2e_' + $suffix + '_case_source'
 $caseTarget = 'mssqldump_e2e_' + $suffix + '_case_target'
 $created = [Collections.Generic.List[string]]::new()
+$fullTextEnabled = $false
 
 if ($ModulePath) {
     Import-Module -Name $ModulePath -ErrorAction Stop
@@ -101,7 +103,7 @@ FROM (
  LEFT JOIN sys.table_types t ON t.type_table_object_id = c.object_id
  LEFT JOIN sys.default_constraints d ON d.object_id = c.default_object_id
  LEFT JOIN sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id
- WHERE s.name = 'lab' AND o.type IN ('U', 'TT')
+ WHERE s.name = 'lab' AND o.type IN ('U', 'TT') AND c.is_hidden = 0 AND c.graph_type IS NULL
  UNION ALL
  SELECT 'module', o.name, m.definition
  FROM sys.sql_modules m JOIN sys.objects o ON o.object_id = m.object_id
@@ -114,6 +116,7 @@ FROM (
  FROM sys.indexes i JOIN sys.objects o ON o.object_id = i.object_id
  JOIN sys.schemas s ON s.schema_id = o.schema_id
  WHERE s.name = 'lab' AND o.type = 'U' AND i.index_id > 0
+   AND NOT EXISTS (SELECT 1 FROM sys.tables gt WHERE gt.object_id = o.object_id AND (gt.is_node = 1 OR gt.is_edge = 1))
  UNION ALL
  SELECT 'index-column', o.name + '.' + i.name + '.' + c.name,
    CONVERT(varchar(4), ic.key_ordinal) + ':' +
@@ -123,6 +126,7 @@ FROM (
  JOIN sys.schemas s ON s.schema_id = o.schema_id
  JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
  WHERE s.name = 'lab' AND o.type = 'U' AND i.index_id > 0
+   AND NOT EXISTS (SELECT 1 FROM sys.tables gt WHERE gt.object_id = o.object_id AND (gt.is_node = 1 OR gt.is_edge = 1))
  UNION ALL
  SELECT 'foreign-key', fk.name,
    OBJECT_NAME(fk.parent_object_id) + '>' + OBJECT_NAME(fk.referenced_object_id) + ':' +
@@ -137,6 +141,51 @@ FROM (
  SELECT 'synonym', sn.name, sn.base_object_name
  FROM sys.synonyms sn JOIN sys.schemas s ON s.schema_id = sn.schema_id
  WHERE s.name = 'lab'
+ UNION ALL
+ SELECT 'table-feature', t.name,
+   CONCAT(t.temporal_type, ':', t.is_memory_optimized, ':', t.is_node, ':', t.is_edge)
+ FROM sys.tables t JOIN sys.schemas s ON s.schema_id = t.schema_id WHERE s.name = 'lab'
+ UNION ALL
+ SELECT 'graph-index', t.name + '.' + i.name,
+   CONCAT(i.type_desc, ':', i.is_unique, ':', i.is_primary_key, ':', keys.KeyColumns)
+ FROM sys.tables t JOIN sys.schemas s ON s.schema_id = t.schema_id
+ JOIN sys.indexes i ON i.object_id = t.object_id AND i.index_id > 0
+ CROSS APPLY (
+   SELECT STRING_AGG(CONVERT(nvarchar(max), COALESCE(c.graph_type_desc COLLATE DATABASE_DEFAULT, c.name COLLATE DATABASE_DEFAULT)), ',')
+     WITHIN GROUP (ORDER BY ic.key_ordinal) AS KeyColumns
+   FROM sys.index_columns ic JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+   WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.key_ordinal > 0
+ ) keys
+ WHERE s.name = 'lab' AND (t.is_node = 1 OR t.is_edge = 1)
+ UNION ALL
+ SELECT 'compression', t.name + '.' + COALESCE(i.name, '<heap>') + '.' + CONVERT(varchar(3), p.partition_number),
+   p.data_compression_desc
+ FROM sys.partitions p JOIN sys.indexes i ON i.object_id = p.object_id AND i.index_id = p.index_id
+ JOIN sys.tables t ON t.object_id = p.object_id
+ WHERE SCHEMA_NAME(t.schema_id) = 'lab' AND t.name IN ('FixturePartitioned', 'ParcelCompressed')
+ UNION ALL
+ SELECT 'column-collation', t.name + '.' + c.name, c.collation_name
+ FROM sys.tables t JOIN sys.columns c ON c.object_id = t.object_id
+ WHERE SCHEMA_NAME(t.schema_id) = 'lab' AND t.name = 'ParcelCompressed' AND c.name IN ('LegacyCode', 'Utf8Code')
+ UNION ALL
+ SELECT 'legacy-binding', t.name + '.' + c.name,
+   COALESCE(OBJECT_NAME(c.rule_object_id), '<none>') + ':' + COALESCE(OBJECT_NAME(c.default_object_id), '<none>')
+ FROM sys.tables t JOIN sys.columns c ON c.object_id = t.object_id
+ WHERE SCHEMA_NAME(t.schema_id) = 'lab' AND t.name = 'ParcelLegacy' AND c.name = 'Score'
+ UNION ALL
+ SELECT 'trigger-order', 'ParcelSearch',
+   CONCAT(CONVERT(int, OBJECTPROPERTYEX(OBJECT_ID(N'lab.ParcelFirst'), 'ExecIsFirstInsertTrigger')), ':',
+          CONVERT(int, OBJECTPROPERTYEX(OBJECT_ID(N'lab.ParcelLast'), 'ExecIsLastInsertTrigger')))
+ UNION ALL
+ SELECT 'fulltext-stopword', sw.stopword, CONVERT(varchar(6), sw.language_id)
+ FROM sys.fulltext_stopwords sw JOIN sys.fulltext_stoplists sl ON sl.stoplist_id = sw.stoplist_id
+ WHERE sl.name = 'ParcelStoplist'
+ UNION ALL
+ SELECT 'fulltext-index', t.name, fc.name + ':' + sl.name
+ FROM sys.fulltext_indexes fi JOIN sys.tables t ON t.object_id = fi.object_id
+ JOIN sys.fulltext_catalogs fc ON fc.fulltext_catalog_id = fi.fulltext_catalog_id
+ JOIN sys.fulltext_stoplists sl ON sl.stoplist_id = fi.stoplist_id
+ WHERE SCHEMA_NAME(t.schema_id) = 'lab'
 ) catalog ORDER BY Kind, ObjectName, Detail;
 '@
     @(Invoke-E2ESql -Database $Database -Query $query | ForEach-Object {
@@ -190,6 +239,57 @@ function Assert-E2ETenantRowVisibility {
     }
 }
 
+function Assert-E2EFixtureFeatureSet {
+    param([string]$Database, [bool]$FullTextEnabled)
+    $checks = @'
+SELECT Feature, Actual FROM (
+ SELECT 'node indexes' AS Feature, (SELECT COUNT(*) FROM sys.indexes WHERE object_id = OBJECT_ID(N'lab.ParcelNode') AND name IN (N'UX_ParcelNode_GraphId', N'UX_ParcelNode_GraphId_Extra')) AS Actual
+ UNION ALL SELECT 'clustered edge index', (SELECT COUNT(*) FROM sys.indexes WHERE object_id = OBJECT_ID(N'lab.ParcelRoute') AND name = N'UX_ParcelRoute_GraphId' AND type = 1)
+ UNION ALL SELECT 'included graph column', (SELECT COUNT(*) FROM sys.index_columns ic JOIN sys.indexes i ON i.object_id = ic.object_id AND i.index_id = ic.index_id WHERE i.object_id = OBJECT_ID(N'lab.ParcelNode') AND i.name = N'UX_ParcelNode_GraphId' AND ic.is_included_column = 1 AND COL_NAME(ic.object_id, ic.column_id) = N'Label')
+ UNION ALL SELECT 'edge constraint', (SELECT COUNT(*) FROM sys.edge_constraints WHERE parent_object_id = OBJECT_ID(N'lab.ParcelRoute') AND name = N'EC_ParcelRoute')
+ UNION ALL SELECT 'legacy bindings', (SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID(N'lab.ParcelLegacy') AND name = N'Score' AND rule_object_id = OBJECT_ID(N'lab.PositiveScore', N'R') AND default_object_id = OBJECT_ID(N'lab.StandardScore', N'D'))
+ UNION ALL SELECT 'first trigger', CONVERT(int, OBJECTPROPERTYEX(OBJECT_ID(N'lab.ParcelFirst'), 'ExecIsFirstInsertTrigger'))
+ UNION ALL SELECT 'last trigger', CONVERT(int, OBJECTPROPERTYEX(OBJECT_ID(N'lab.ParcelLast'), 'ExecIsLastInsertTrigger'))
+ UNION ALL SELECT 'XTP table', (SELECT COUNT(*) FROM sys.tables WHERE object_id = OBJECT_ID(N'lab.ParcelMemory') AND is_memory_optimized = 1)
+ UNION ALL SELECT 'ROW partition', (SELECT COUNT(*) FROM sys.partitions WHERE object_id = OBJECT_ID(N'lab.FixturePartitioned') AND index_id = 0 AND partition_number = 1 AND data_compression_desc = 'ROW')
+ UNION ALL SELECT 'PAGE partition', (SELECT COUNT(*) FROM sys.partitions WHERE object_id = OBJECT_ID(N'lab.FixturePartitioned') AND index_id = 0 AND partition_number = 2 AND data_compression_desc = 'PAGE')
+ UNION ALL SELECT 'NONE partition', (SELECT COUNT(*) FROM sys.partitions WHERE object_id = OBJECT_ID(N'lab.FixturePartitioned') AND index_id = 0 AND partition_number = 3 AND data_compression_desc = 'NONE')
+ UNION ALL SELECT 'PAGE index', (SELECT COUNT(*) FROM sys.partitions p JOIN sys.indexes i ON i.object_id = p.object_id AND i.index_id = p.index_id WHERE i.object_id = OBJECT_ID(N'lab.ParcelCompressed') AND i.name = N'IX_ParcelCompressed_Payload' AND p.data_compression_desc = 'PAGE')
+ UNION ALL SELECT 'ROW table', (SELECT COUNT(*) FROM sys.partitions WHERE object_id = OBJECT_ID(N'lab.ParcelCompressed') AND index_id = 1 AND data_compression_desc = 'ROW')
+ UNION ALL SELECT 'legacy collation', (SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID(N'lab.ParcelCompressed') AND name = N'LegacyCode' AND collation_name = N'SQL_Latin1_General_CP1_CI_AS')
+ UNION ALL SELECT 'UTF8 collation', (SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID(N'lab.ParcelCompressed') AND name = N'Utf8Code' AND collation_name = N'Latin1_General_100_CI_AS_SC_UTF8')
+ UNION ALL SELECT 'temporal table', (SELECT COUNT(*) FROM sys.tables WHERE object_id = OBJECT_ID(N'lab.ParcelTemporal') AND temporal_type = 2 AND history_table_id = OBJECT_ID(N'lab.ParcelHistory'))
+ UNION ALL SELECT 'implicit graph index', (SELECT COUNT(*) FROM sys.indexes WHERE object_id = OBJECT_ID(N'lab.ParcelPoint') AND index_id > 0 AND is_unique = 1)
+ UNION ALL SELECT 'columnstore', (SELECT COUNT(*) FROM sys.indexes WHERE object_id = OBJECT_ID(N'lab.ParcelMetric') AND name = N'IX_ParcelMetric_Columnstore' AND type = 6)
+ UNION ALL SELECT 'computed column', (SELECT COUNT(*) FROM sys.computed_columns WHERE object_id = OBJECT_ID(N'lab.ParcelExtras') AND name = N'NextId' AND is_persisted = 1)
+ UNION ALL SELECT 'sparse column', (SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID(N'lab.ParcelExtras') AND name = N'Tag' AND is_sparse = 1)
+ UNION ALL SELECT 'rowversion', (SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID(N'lab.ParcelExtras') AND name = N'Stamp' AND system_type_id = 189)
+ UNION ALL SELECT 'masked column', (SELECT COUNT(*) FROM sys.masked_columns WHERE object_id = OBJECT_ID(N'lab.ParcelExtras') AND name = N'Recipient' AND is_masked = 1)
+ UNION ALL SELECT 'DDL trigger', (SELECT COUNT(*) FROM sys.triggers WHERE parent_class = 0 AND name = N'ParcelDdlMarker' AND is_disabled = 0)
+ UNION ALL SELECT 'PAGE aligned index partition', (SELECT COUNT(*) FROM sys.partitions p JOIN sys.indexes i ON i.object_id = p.object_id AND i.index_id = p.index_id WHERE i.object_id = OBJECT_ID(N'lab.FixturePartitioned') AND i.name = N'IX_FixturePartitioned_Id' AND p.partition_number = 2 AND p.data_compression_desc = 'PAGE')
+ UNION ALL SELECT 'alias type', (
+   SELECT COUNT(*) FROM sys.types
+   WHERE user_type_id = TYPE_ID(N'lab.ParcelCode') AND is_user_defined = 1 AND is_table_type = 0
+     AND system_type_id = TYPE_ID(N'varchar') AND max_length = 20 AND is_nullable = 0
+ )
+ UNION ALL SELECT 'table description', (
+   SELECT COUNT(*) FROM sys.extended_properties
+   WHERE class = 1 AND major_id = OBJECT_ID(N'lab.ParcelCompressed', N'U') AND minor_id = 0
+     AND name = N'MS_Description' AND CONVERT(nvarchar(4000), value) = N'Fictional parcel tracking fixture'
+ )
+ UNION ALL SELECT 'fulltext search property list', (
+   SELECT COUNT(*) FROM sys.registered_search_property_lists WHERE name = N'ParcelProperties'
+ )
+ UNION ALL SELECT 'fulltext stopword', (SELECT COUNT(*) FROM sys.fulltext_stopwords w JOIN sys.fulltext_stoplists s ON s.stoplist_id = w.stoplist_id WHERE s.name = N'ParcelStoplist' AND w.stopword = N'parcelword' AND w.language_id = 1033)
+ UNION ALL SELECT 'fulltext index', (SELECT COUNT(*) FROM sys.fulltext_indexes WHERE object_id = OBJECT_ID(N'lab.ParcelSearch'))
+) AS checks;
+'@
+    foreach ($row in Invoke-E2ESql -Database $Database -Query $checks) {
+        $expected = if ($row.Feature -like 'fulltext*' -and -not $FullTextEnabled) { 0 } elseif ($row.Feature -eq 'node indexes') { 2 } else { 1 }
+        Assert-E2EEqual -Expected $expected -Actual ([int]$row.Actual) -Context "$Database $($row.Feature)"
+    }
+}
+
 $testFailed = $false
 try {
     $tempItem = Get-Item -LiteralPath $tempRoot -Force -ErrorAction Stop
@@ -201,7 +301,17 @@ try {
         throw 'Refusing a reparse-point test directory.'
     }
     $ownedTestRoot = $directory.FullName
-    foreach ($name in @($source, $restored, $direct, $caseSource, $caseTarget)) {
+    $features = Invoke-E2ESql -Database master -Query @'
+SELECT CONVERT(varchar(30), SERVERPROPERTY('ProductVersion')) AS ProductVersion,
+       CONVERT(int, SERVERPROPERTY('IsFullTextInstalled')) AS FullTextInstalled,
+       CONVERT(int, SERVERPROPERTY('IsXTPSupported')) AS XtpSupported;
+'@
+    if ([int]$features.XtpSupported -ne 1) {
+        throw 'Public E2E requires SQL Server with memory-optimized data support.'
+    }
+    $fullTextEnabled = [int]$features.FullTextInstalled -eq 1
+    Write-Output "Fixture features: SQL Server $($features.ProductVersion); XTP=on; FullText=$(if ($fullTextEnabled) { 'on' } else { 'off' })."
+    foreach ($name in @($source, $restored, $direct, $caseSource, $caseTarget, $transactionSource)) {
         $exists = Invoke-E2ESql -Database master -Query "SELECT DB_ID(N'$name') AS Id;"
         if ($exists.Id -ne [DBNull]::Value) {
             throw 'Refusing to reuse an existing fixture database.'
@@ -211,21 +321,17 @@ try {
         Invoke-E2ESql -Database master -Query "CREATE DATABASE [$name]$collation;" | Out-Null
         if ($name -in @($source, $restored, $direct)) {
             Invoke-E2ESql -Database master -Query "ALTER DATABASE [$name] ADD FILEGROUP [FixtureArchive];" | Out-Null
+            Invoke-E2ESql -Database master -Query "ALTER DATABASE [$name] ADD FILEGROUP [FixtureXtp] CONTAINS MEMORY_OPTIMIZED_DATA;" | Out-Null
             $dataFile = Invoke-E2ESql -Database master -Query "SELECT physical_name + N'.archive.ndf' AS ArchivePath FROM sys.master_files WHERE database_id = DB_ID(N'$name') AND file_id = 1;"
             $archivePath = $dataFile.ArchivePath.Replace("'", "''")
             Invoke-E2ESql -Database master -Query "ALTER DATABASE [$name] ADD FILE (NAME = FixtureArchiveData, FILENAME = N'$archivePath') TO FILEGROUP [FixtureArchive];" | Out-Null
+            $xtpPath = $dataFile.ArchivePath.Replace('.archive.ndf', '.xtp').Replace("'", "''")
+            Invoke-E2ESql -Database master -Query "ALTER DATABASE [$name] ADD FILE (NAME = FixtureXtpData, FILENAME = N'$xtpPath') TO FILEGROUP [FixtureXtp];" | Out-Null
         }
     }
     $fixture = Join-Path $PSScriptRoot 'Fixture.sql'
-    Invoke-E2ESql -Database $source -InputFile $fixture -Variable @("SourceDatabase=$source") | Out-Null
-    Invoke-E2ESql -Database $source -Query @'
-CREATE PARTITION FUNCTION FixtureRange(int) AS RANGE RIGHT FOR VALUES (10, 20);
-GO
-CREATE PARTITION SCHEME FixtureLayout AS PARTITION FixtureRange TO ([PRIMARY], [FixtureArchive], [FixtureArchive]);
-GO
-CREATE TABLE lab.FixturePartitioned (Id int NOT NULL) ON FixtureLayout(Id);
-GO
-'@ | Out-Null
+    $fullTextValue = if ($fullTextEnabled) { '1' } else { '0' }
+    Invoke-E2ESql -Database $source -InputFile $fixture -Variable @("SourceDatabase=$source", "FullTextEnabled=$fullTextValue") | Out-Null
     Invoke-E2ESql -Database $source -Query @"
 CREATE TABLE lab.JoinLeft (
     RefId int NOT NULL,
@@ -261,6 +367,8 @@ WHERE EXISTS (SELECT 1 FROM lab.JoinLeft AS a JOIN lab.JoinRight AS b ON a.SafeI
 GO
 "@ | Out-Null
     Assert-E2EEqual -Expected 2 -Actual ([int](Invoke-E2ESql -Database $source -Query 'SELECT COUNT(*) AS Total FROM lab.Parent;').Total) -Context 'Source seed count'
+    Assert-E2EFixtureFeatureSet -Database $source -FullTextEnabled $fullTextEnabled
+    $expected = @(Get-E2ECatalog -Database $source)
     Assert-E2ETenantPolicy -Database $source
     Assert-E2ETenantRowVisibility -Database $source -TenantId 1 -ExpectedCount 1 -ExpectedName 'tenant-one'
     Assert-E2ETenantRowVisibility -Database $source -TenantId 2 -ExpectedCount 1 -ExpectedName 'tenant-two'
@@ -311,12 +419,17 @@ GO
             throw "Expected collation and JOIN details in $report."
         }
     }
+    # Memory-optimized DDL cannot run inside a user transaction. Exercise rollback on a disk-based package.
+    Invoke-E2ESql -Database $transactionSource -Query 'CREATE TABLE dbo.TransactionSample (Id int NOT NULL);' | Out-Null
     $failed = Join-Path $testRoot 'failed'
-    Copy-Item -LiteralPath $directArgs.OutputDirectory -Destination $failed -Recurse
+    $failureArgs = $directArgs.Clone()
+    $failureArgs.Database = $transactionSource
+    $failureArgs.OutputDirectory = $failed
+    & $directGenerator @failureArgs | Out-Null
     $objects = Join-Path $failed 'objects'
-    [IO.File]::WriteAllText((Join-Path $objects '9997.rollback.sql'), "CREATE TABLE lab.E2E_RollbackProbe (Id int NOT NULL);`nGO`n")
-    [IO.File]::WriteAllText((Join-Path $objects '9998.fail.sql'), "CREATE TABLE lab.E2E_Failure (Id int, Id int);`nGO`n")
-    [IO.File]::WriteAllText((Join-Path $objects '9999.marker.sql'), "CREATE TABLE lab.E2E_LaterMarker (Id int NOT NULL);`nGO`n")
+    [IO.File]::WriteAllText((Join-Path $objects '9997.rollback.sql'), "CREATE TABLE dbo.E2E_RollbackProbe (Id int NOT NULL);`nGO`n")
+    [IO.File]::WriteAllText((Join-Path $objects '9998.fail.sql'), "CREATE TABLE dbo.E2E_Failure (Id int, Id int);`nGO`n")
+    [IO.File]::WriteAllText((Join-Path $objects '9999.marker.sql'), "CREATE TABLE dbo.E2E_LaterMarker (Id int NOT NULL);`nGO`n")
     $failedInstall = Join-Path $failed 'Install.sql'
     $installText = [IO.File]::ReadAllText($failedInstall)
     $commit = 'COMMIT TRANSACTION;'
@@ -362,7 +475,7 @@ GO
     } finally {
         $process.Dispose()
     }
-    foreach ($object in @('lab.E2E_RollbackProbe', 'lab.E2E_Failure', 'lab.E2E_LaterMarker')) {
+    foreach ($object in @('dbo.TransactionSample', 'dbo.E2E_RollbackProbe', 'dbo.E2E_Failure', 'dbo.E2E_LaterMarker')) {
         $id = (Invoke-E2ESql -Database $direct -Query "SELECT OBJECT_ID(N'$object') AS Id;").Id
         if ($id -ne [DBNull]::Value -and $null -ne $id) {
             throw "$object remained after failing install."
@@ -438,7 +551,6 @@ GO
         $collation = Invoke-E2ESql -Database $target -Query "SELECT collation_name FROM sys.columns WHERE object_id=OBJECT_ID(N'lab.JoinLeft') AND name=N'LegacyLabel';"
         Assert-E2EEqual -Expected 'SQL_Latin1_General_CP1_CI_AS' -Actual $collation.collation_name -Context "$target column collation"
     }
-    $expected = @(Get-E2ECatalog -Database $source)
     $triggerProbe = @'
 BEGIN TRY
     BEGIN TRANSACTION;
@@ -454,16 +566,90 @@ END CATCH;
 '@
     foreach ($target in @($restored, $direct)) {
         $actual = @(Get-E2ECatalog -Database $target)
-        $differences = @(Compare-Object $expected $actual)
+        $differences = @(Compare-Object $expected $actual -CaseSensitive)
         if ($differences) {
             $samples = $differences | Select-Object -First 4 -ExpandProperty InputObject
             throw "Catalog mismatch in $target. $($samples -join ' / ')"
         }
+        Assert-E2EFixtureFeatureSet -Database $target -FullTextEnabled $fullTextEnabled
         Assert-E2EEqual -Expected 0 -Actual ([int](Invoke-E2ESql -Database $target -Query 'SELECT COUNT(*) AS Total FROM lab.Parent;').Total) -Context "$target seed rows"
         Assert-E2EEqual -Expected 0 -Actual ([int](Invoke-E2ESql -Database $target -Query 'SELECT COUNT(*) AS Total FROM lab.ParentNames;').Total) -Context "$target view binding"
         Assert-E2EEqual -Expected 0 -Actual ([int](Invoke-E2ESql -Database $target -Query 'SELECT lab.ParentCount() AS Total;').Total) -Context "$target function binding"
         Assert-E2EEqual -Expected 0 -Actual ([int](Invoke-E2ESql -Database $target -Query 'EXEC lab.ReadParentCount;').Total) -Context "$target procedure binding"
         Assert-E2EEqual -Expected 51020 -Actual ([int](Invoke-E2ESql -Database $target -Query $triggerProbe).ErrorNumber) -Context "$target trigger behavior"
+        $legacyProbe = @'
+SET XACT_ABORT OFF;
+BEGIN TRY
+    BEGIN TRANSACTION;
+    INSERT lab.ParcelLegacy(ParcelId) VALUES (710001);
+    DECLARE @boundDefault int = (SELECT Score FROM lab.ParcelLegacy WHERE ParcelId = 710001);
+    DECLARE @ruleError int = 0;
+    BEGIN TRY
+        UPDATE lab.ParcelLegacy SET Score = -1 WHERE ParcelId = 710001;
+    END TRY
+    BEGIN CATCH
+        SET @ruleError = ERROR_NUMBER();
+    END CATCH;
+    ROLLBACK TRANSACTION;
+    SELECT @boundDefault AS BoundDefault, @ruleError AS RuleError;
+END TRY
+BEGIN CATCH
+    IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+    THROW;
+END CATCH;
+'@
+        $legacy = Invoke-E2ESql -Database $target -Query $legacyProbe
+        Assert-E2EEqual -Expected '1/513' -Actual "$($legacy.BoundDefault)/$($legacy.RuleError)" -Context "$target legacy default and rule behavior"
+        $parcelProbe = @'
+BEGIN TRY
+    BEGIN TRANSACTION;
+    INSERT lab.ParcelSearch(ParcelId, Description) VALUES (900001, N'fictional parcel');
+    SELECT STRING_AGG(StepName, ',') WITHIN GROUP (ORDER BY LogId) AS TriggerSteps
+    FROM lab.ParcelTriggerLog WHERE ParcelId = 900001;
+    ROLLBACK TRANSACTION;
+END TRY
+BEGIN CATCH
+    IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+    THROW;
+END CATCH;
+'@
+        Assert-E2EEqual -Expected 'first,last' -Actual ([string](Invoke-E2ESql -Database $target -Query $parcelProbe).TriggerSteps) -Context "$target trigger sequence"
+        $graphProbe = @'
+BEGIN TRY
+    BEGIN TRANSACTION;
+    INSERT lab.ParcelNode(ParcelId, Label) VALUES (1, N'first'), (2, N'second');
+    INSERT lab.ParcelRoute($from_id, $to_id, RouteName)
+    SELECT a.$node_id, b.$node_id, N'fictional route'
+    FROM lab.ParcelNode AS a CROSS JOIN lab.ParcelNode AS b
+    WHERE a.ParcelId = 1 AND b.ParcelId = 2;
+    SELECT COUNT(*) AS EdgeCount FROM lab.ParcelRoute;
+    ROLLBACK TRANSACTION;
+END TRY
+BEGIN CATCH
+    IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+    THROW;
+END CATCH;
+'@
+        Assert-E2EEqual -Expected 1 -Actual ([int](Invoke-E2ESql -Database $target -Query $graphProbe).EdgeCount) -Context "$target graph edge insert"
+        $storageProbe = @'
+BEGIN TRY
+    BEGIN TRANSACTION;
+    INSERT lab.ParcelCompressed(ParcelId, LegacyCode, Utf8Code) VALUES (1, 'alpha', NCHAR(233));
+    SELECT DATALENGTH(Utf8Code) AS Utf8Bytes FROM lab.ParcelCompressed WHERE ParcelId = 1;
+    ROLLBACK TRANSACTION;
+END TRY
+BEGIN CATCH
+    IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+    THROW;
+END CATCH;
+'@
+        Assert-E2EEqual -Expected 2 -Actual ([int](Invoke-E2ESql -Database $target -Query $storageProbe).Utf8Bytes) -Context "$target UTF8 varchar storage"
+        Invoke-E2ESql -Database $target -Query "INSERT lab.ParcelMemory(ParcelId, Status) VALUES (1, N'created');" | Out-Null
+        try {
+            Assert-E2EEqual -Expected 1 -Actual ([int](Invoke-E2ESql -Database $target -Query 'SELECT COUNT(*) AS Total FROM lab.ParcelMemory WHERE ParcelId = 1;').Total) -Context "$target XTP write"
+        } finally {
+            Invoke-E2ESql -Database $target -Query 'DELETE lab.ParcelMemory WHERE ParcelId = 1;' | Out-Null
+        }
         $partition = Invoke-E2ESql -Database $target -Query @'
 INSERT lab.FixturePartitioned VALUES (11);
 SELECT p.partition_number, fg.name AS filegroup_name
@@ -480,21 +666,23 @@ WHERE p.object_id = OBJECT_ID(N'lab.FixturePartitioned') AND p.index_id = 0 AND 
         throw 'Restored view still references the source database.'
     }
 
-    $exportAgain = Join-Path $testRoot 'export-again'
-    $exportArgs.Database = $restored
-    $exportArgs.OutputDirectory = $exportAgain
-    & $exporter @exportArgs | Out-Null
-    $exportRoot = Join-Path $testRoot 'export'
+    $exportRoot = $exportArgs.OutputDirectory
     $firstFiles = @(Get-ChildItem -LiteralPath $exportRoot -Recurse -File -Filter '*.sql' |
-            ForEach-Object { [IO.Path]::GetRelativePath($exportRoot, $_.FullName).Replace('\', '/') } | Sort-Object)
-    $secondFiles = @(Get-ChildItem -LiteralPath $exportAgain -Recurse -File -Filter '*.sql' |
-            ForEach-Object { [IO.Path]::GetRelativePath($exportAgain, $_.FullName).Replace('\', '/') } | Sort-Object)
-    Assert-E2EEqual -Expected ($firstFiles -join "`n") -Actual ($secondFiles -join "`n") -Context 'Re-exported SQL file paths'
-    foreach ($relative in $firstFiles) {
-        $firstSql = [IO.File]::ReadAllText((Join-Path $exportRoot $relative)) -replace "`r`n", "`n"
-        $secondSql = [IO.File]::ReadAllText((Join-Path $exportAgain $relative)) -replace "`r`n", "`n"
-        $firstSql = $firstSql.Replace("[$source].", '').Replace("$source.", '')
-        Assert-E2EEqual -Expected $firstSql -Actual $secondSql -Context "Re-exported $relative"
+            ForEach-Object { [IO.Path]::GetRelativePath($exportRoot, $_.FullName).Replace('\', '/') } | Sort-Object -CaseSensitive)
+    foreach ($target in @($restored, $direct)) {
+        $exportAgain = Join-Path $testRoot "export-again-$target"
+        $reexportArgs = $exportArgs.Clone()
+        $reexportArgs.Database = $target
+        $reexportArgs.OutputDirectory = $exportAgain
+        & $exporter @reexportArgs | Out-Null
+        $secondFiles = @(Get-ChildItem -LiteralPath $exportAgain -Recurse -File -Filter '*.sql' |
+                ForEach-Object { [IO.Path]::GetRelativePath($exportAgain, $_.FullName).Replace('\', '/') } | Sort-Object -CaseSensitive)
+        Assert-E2EEqual -Expected ($firstFiles -join [char]10) -Actual ($secondFiles -join [char]10) -Context "$target re-exported SQL file paths"
+        foreach ($relative in $firstFiles) {
+            $firstHash = (Get-FileHash -LiteralPath (Join-Path $exportRoot $relative) -Algorithm SHA256).Hash
+            $secondHash = (Get-FileHash -LiteralPath (Join-Path $exportAgain $relative) -Algorithm SHA256).Hash
+            Assert-E2EEqual -Expected $firstHash -Actual $secondHash -Context "$target re-exported $relative bytes"
+        }
     }
 
     Write-Output 'Public SQL Server E2E passed: exporter, direct generator, catalog, binding, re-export, and included DDL failure.'

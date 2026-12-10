@@ -357,9 +357,11 @@ function Convert-MssqlSelfReferenceText([string]$Sql, $Ast, [int]$Origin, [strin
     return $Sql
 }
 
-function Get-MssqlTriggerBatchName($Statements) {
+function Get-MssqlTriggerBatchName($Statements, $MetadataCalls) {
     foreach ($statement in $Statements) {
-        if ($statement -is [Microsoft.SqlServer.TransactSql.ScriptDom.TriggerStatementBody]) {
+        if ($MetadataCalls.ContainsKey($statement) -and $MetadataCalls[$statement].Trigger) {
+            $MetadataCalls[$statement].Trigger
+        } elseif ($statement -is [Microsoft.SqlServer.TransactSql.ScriptDom.TriggerStatementBody]) {
             $statement.Name.BaseIdentifier.Value
         } elseif ($statement -is [Microsoft.SqlServer.TransactSql.ScriptDom.EnableDisableTriggerStatement] -or
             $statement -is [Microsoft.SqlServer.TransactSql.ScriptDom.AlterTableTriggerModificationStatement]) {
@@ -370,6 +372,77 @@ function Get-MssqlTriggerBatchName($Statements) {
             }
         }
     }
+}
+
+function Get-MssqlInlineGraphIndexSql($Index, [string]$Sql) {
+    $options = @(foreach ($option in $Index.IndexOptions) {
+            if ($option.OptionKind -in 'SortInTempDB', 'DropExisting', 'Online') {
+                if ($option.OptionState -ne 'Off') { return }
+                continue
+            }
+            if ($option.OptionKind -notin 'PadIndex', 'FillFactor', 'IgnoreDupKey', 'StatisticsNoRecompute',
+                'StatisticsIncremental', 'AllowRowLocks', 'AllowPageLocks', 'OptimizeForSequentialKey', 'DataCompression') { return }
+            $Sql.Substring($option.StartOffset, $option.FragmentLength)
+        })
+    $name = $Sql.Substring($Index.Name.StartOffset, $Index.Name.FragmentLength)
+    $column = $Index.Columns[0]
+    $key = $Sql.Substring($column.StartOffset, $column.FragmentLength)
+    $suffix = if ($options.Count) { ' WITH (' + ($options -join ', ') + ')' }else { '' }
+    $placement = $Index.OnFileGroupOrPartitionScheme
+    if ($placement) {
+        $suffix += ' ON ' + $Sql.Substring($placement.StartOffset, $placement.FragmentLength)
+    }
+    $include = if ($Index.IncludeColumns.Count) {
+        ' INCLUDE (' + (($Index.IncludeColumns | ForEach-Object { $Sql.Substring($_.StartOffset, $_.FragmentLength) }) -join ', ') + ')'
+    } else { '' }
+    $kind = if ($Index.Clustered) { 'CLUSTERED' }else { 'NONCLUSTERED' }
+    "INDEX $name UNIQUE $kind ($key)$include$suffix"
+}
+
+function Convert-MssqlGraphIndex([string[]]$Batches, $Parser) {
+    $tables = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    $edits = [Collections.Generic.List[object]]::new()
+    for ($i = 0; $i -lt $Batches.Count; $i++) {
+        $sql = $Batches[$i]
+        if ($sql -notmatch '\bAS\s+(?:NODE|EDGE)\b|\$(?:node|edge)_id\b') { continue }
+        $errors = $null
+        $ast = Read-MssqlInstallSql -Sql $sql -Parser $Parser -Errors ([ref]$errors)
+        if ($errors.Count) { continue }
+        foreach ($stmt in $ast.Batches.Statements) {
+            if ($stmt -is [Microsoft.SqlServer.TransactSql.ScriptDom.CreateTableStatement] -and ($stmt.AsNode -or $stmt.AsEdge) -and
+                $stmt.SchemaObjectName.Identifiers.Count -eq 2 -and $stmt.Definition) {
+                $key = $stmt.SchemaObjectName.Identifiers.Value -join [char]0
+                $identity = if ($stmt.AsNode) { 'PseudoColumnGraphNodeId' }else { 'PseudoColumnGraphEdgeId' }
+                $inline = @($stmt.Definition.Indexes | Where-Object Unique) + @($stmt.Definition.TableConstraints | Where-Object {
+                        $_ -is [Microsoft.SqlServer.TransactSql.ScriptDom.UniqueConstraintDefinition]
+                    })
+                if (!($inline | Where-Object { $_.Columns.Count -eq 1 -and $_.Columns[0].Column.ColumnType -eq $identity })) {
+                    $tables[$key] = [pscustomobject]@{ Batch = $i; Offset = $stmt.Definition.StartOffset + $stmt.Definition.FragmentLength; Identity = $identity }
+                }
+            } elseif ($stmt -is [Microsoft.SqlServer.TransactSql.ScriptDom.CreateIndexStatement] -and $stmt.Unique -and
+                $stmt.Columns.Count -eq 1 -and !$stmt.FilterPredicate -and
+                !$stmt.FileStreamOn -and $stmt.OnName.Identifiers.Count -eq 2) {
+                $key = $stmt.OnName.Identifiers.Value -join [char]0
+                if (!$tables.ContainsKey($key) -or $stmt.Columns[0].Column.ColumnType -ne $tables[$key].Identity) { continue }
+                $clause = Get-MssqlInlineGraphIndexSql -Index $stmt -Sql $sql
+                if (!$clause) { continue }
+                $table = $tables[$key]
+                # SQL Server generates its own unique graph index if CREATE TABLE has none.
+                $edits.Add([pscustomobject]@{ Batch = $table.Batch; Offset = $table.Offset; Length = 0; Text = ", $clause" })
+                $edits.Add([pscustomobject]@{ Batch = $i; Offset = $stmt.StartOffset; Length = $stmt.FragmentLength; Text = '' })
+                $null = $tables.Remove($key)
+            }
+        }
+    }
+    foreach ($group in ($edits | Group-Object Batch)) {
+        $index = $group.Group[0].Batch
+        $sql = $Batches[$index]
+        foreach ($edit in ($group.Group | Sort-Object Offset -Descending)) {
+            $sql = $sql.Remove($edit.Offset, $edit.Length).Insert($edit.Offset, $edit.Text)
+        }
+        $Batches[$index] = $sql
+    }
+    $Batches
 }
 
 function Get-MssqlBatchSpan([string]$Sql, $Ast) {
@@ -422,7 +495,66 @@ function Get-MssqlExecutableStatement($Statement) {
     }
 }
 
-function Assert-MssqlSchemaInput([string]$Sql, $Ast, [string]$Path) {
+function Read-MssqlLocalLiteralName($Literal, $Parser, [int]$MaxParts) {
+    if ($Literal -isnot [Microsoft.SqlServer.TransactSql.ScriptDom.StringLiteral]) { return }
+    $value = $Literal.Value.Trim()
+    if (!$value) { return }
+    $errors = $null
+    $name = $Parser.ParseSchemaObjectName([IO.StringReader]::new($value), [ref]$errors)
+    if (!$errors.Count -and $name -and $name.FragmentLength -eq $value.Length -and
+        $name.Identifiers.Count -le $MaxParts -and !($name.Identifiers | Where-Object { !$_.Value })) { $name }
+}
+
+function Get-MssqlSchemaMetadataCall($Statement, $Parser) {
+    $spec = $Statement.ExecuteSpecification
+    if ($spec.Variable -or $spec.ExecuteContext -or $Statement.Options.Count) { return }
+    $entity = $spec.ExecutableEntity
+    if ($entity -isnot [Microsoft.SqlServer.TransactSql.ScriptDom.ExecutableProcedureReference]) { return }
+    $procedure = $entity.ProcedureReference.ProcedureReference
+    if (!$procedure) { return }
+    $name = $procedure.Name
+    if ($spec.LinkedServer -or !$name -or $name.Identifiers.Count -gt 2 -or
+        ($name.Identifiers.Count -eq 2 -and $name.SchemaIdentifier.Value -ine 'sys') -or
+        $procedure.FragmentLength -ne $name.FragmentLength) { return }
+    $operation = $name.BaseIdentifier.Value.ToLowerInvariant()
+    $nameParameter = switch ($operation) {
+        'sp_settriggerorder' { '@triggername' }
+        'sp_bindrule' { '@rulename' }
+        'sp_bindefault' { '@defname' }
+        default { return }
+    }
+    $allowed = if ($operation -eq 'sp_settriggerorder') {
+        $nameParameter, '@order', '@stmttype', '@namespace'
+    } else {
+        $nameParameter, '@objname', '@futureonly'
+    }
+    $arguments = @{}
+    foreach ($parameter in $entity.Parameters) {
+        if (!$parameter.Variable -or $parameter.IsOutput) { return }
+        $key = $parameter.Variable.Name
+        if ($key -notin $allowed -or $arguments.ContainsKey($key)) { return }
+        $arguments[$key] = $parameter.ParameterValue
+    }
+    if ($operation -eq 'sp_settriggerorder') {
+        $trigger = Read-MssqlLocalLiteralName -Literal $arguments[$nameParameter] -Parser $Parser -MaxParts 2
+        if (!$trigger -or ($arguments.ContainsKey('@namespace') -and
+                $arguments['@namespace'] -isnot [Microsoft.SqlServer.TransactSql.ScriptDom.NullLiteral]) -or
+            $arguments['@order'] -isnot [Microsoft.SqlServer.TransactSql.ScriptDom.StringLiteral] -or
+            $arguments['@order'].Value -notin 'First', 'Last', 'None' -or
+            $arguments['@stmttype'] -isnot [Microsoft.SqlServer.TransactSql.ScriptDom.StringLiteral] -or
+            $arguments['@stmttype'].Value -notin 'INSERT', 'UPDATE', 'DELETE') { return }
+        return [pscustomobject]@{Phase = 'triggers'; Trigger = $trigger.BaseIdentifier.Value; Procedure = $name }
+    }
+    if ((Read-MssqlLocalLiteralName -Literal $arguments[$nameParameter] -Parser $Parser -MaxParts 2) -and
+        (Read-MssqlLocalLiteralName -Literal $arguments['@objname'] -Parser $Parser -MaxParts 3) -and
+        (!$arguments.ContainsKey('@futureonly') -or
+        ($arguments['@futureonly'] -is [Microsoft.SqlServer.TransactSql.ScriptDom.StringLiteral] -and
+        $arguments['@futureonly'].Value -ieq 'futureonly'))) {
+        [pscustomobject]@{Phase = 'properties'; Trigger = $null; Procedure = $name }
+    }
+}
+
+function Assert-MssqlSchemaInput([string]$Sql, $Ast, [string]$Path, $Parser, $MetadataCalls) {
     foreach ($token in $Ast.ScriptTokenStream) {
         if ($token.TokenType -notin @('Colon', 'Bang')) { continue }
         $start = 1 + [Math]::Max($Sql.LastIndexOf([char]10, $token.Offset), $Sql.LastIndexOf([char]13, $token.Offset))
@@ -430,7 +562,8 @@ function Assert-MssqlSchemaInput([string]$Sql, $Ast, [string]$Path) {
             throw "SQLCMD commands are not allowed in object files: $Path (line $($token.Line))."
         }
     }
-    foreach ($stmt in ($Ast.Batches.Statements | ForEach-Object { Get-MssqlExecutableStatement $_ })) {
+    $topLevel = @($Ast.Batches.Statements)
+    foreach ($stmt in ($topLevel | ForEach-Object { Get-MssqlExecutableStatement $_ })) {
         $kind = $stmt.GetType().Name
         if ($kind -match '^(Use|BeginTransaction|CommitTransaction|RollbackTransaction|SaveTransaction|CreateDatabase|AlterDatabase.*|Drop.*|Insert|Update|Delete|Merge|TruncateTable|Grant|Deny|Revoke|CreateLogin|AlterLogin.*|CreateServerRole|AlterServerRole|CreateEndpoint|AlterEndpoint|AlterServerConfiguration.*|CreateServerAudit(?:Specification)?|AlterServerAudit(?:Specification)?|AlterResourceGovernor|(?:Create|Alter)(?:External)?ResourcePool|(?:Create|Alter)WorkloadGroup|(?:Create|Alter)AvailabilityGroup)Statement$' -or
             ($kind -eq 'SelectStatement' -and $stmt.Into) -or
@@ -441,11 +574,16 @@ function Assert-MssqlSchemaInput([string]$Sql, $Ast, [string]$Path) {
         }
         if ($kind -eq 'ExecuteStatement') {
             $spec = $stmt.ExecuteSpecification
-            $name = $spec.ExecutableEntity.ProcedureReference.ProcedureReference.Name
-            if ($spec.LinkedServer -or !$name -or $name.BaseIdentifier.Value -ine 'sp_addextendedproperty' -or
-                $name.Identifiers.Count -gt 2 -or ($name.Identifiers.Count -eq 2 -and $name.SchemaIdentifier.Value -ine 'sys')) {
-                throw "Unexpected top-level EXEC in $Path."
-            }
+            $entity = $spec.ExecutableEntity
+            $name = if ($entity -is [Microsoft.SqlServer.TransactSql.ScriptDom.ExecutableProcedureReference] -and
+                $entity.ProcedureReference.ProcedureReference) { $entity.ProcedureReference.ProcedureReference.Name }
+            if (!$spec.LinkedServer -and $name -and $name.BaseIdentifier.Value -ieq 'sp_addextendedproperty' -and
+                ($name.Identifiers.Count -eq 1 -or ($name.Identifiers.Count -eq 2 -and $name.SchemaIdentifier.Value -ieq 'sys'))) { continue }
+            $call = if ($stmt -in $topLevel) { Get-MssqlSchemaMetadataCall -Statement $stmt -Parser $Parser }
+            if (!$call) { throw "Unexpected top-level EXEC in $Path." }
+            # Phase planning uses the statement; dependency analysis uses its procedure name.
+            $MetadataCalls[$stmt] = $call
+            $MetadataCalls[$call.Procedure] = $call
         }
     }
 }
@@ -530,6 +668,7 @@ function Write-MssqlInstall {
     $defaultSchemas = @('dbo', 'guest', 'sys', 'INFORMATION_SCHEMA', 'db_owner', 'db_accessadmin', 'db_securityadmin', 'db_ddladmin', 'db_backupoperator', 'db_datareader', 'db_datawriter', 'db_denydatareader', 'db_denydatawriter')
     $map = @{}
     $nodes = [Collections.Generic.List[object]]::new()
+    $metadataCalls = [Collections.Generic.Dictionary[object, object]]::new()
     $usesOwnName = $false
     $hasMemoryOptimizedDdl = $false
     # Expected folders match the groups created by the exporter.
@@ -555,6 +694,11 @@ function Write-MssqlInstall {
             if (!$map.ContainsKey($lookup)) { $map[$lookup] = [Collections.Generic.List[object]]::new() }
             $map[$lookup].Add($main)
             $sql = [IO.File]::ReadAllText($f.FullName, $enc)
+            if ($folder -eq 'table' -and $sql -match '\bAS\s+(?:NODE|EDGE)\b') {
+                $rewritten = Convert-MssqlGraphIndex -Batches @($sql) -Parser $parser
+                $main.Unchanged = $rewritten -ceq $sql
+                $sql = $rewritten
+            }
             $mainLength = $sql.Length
             $existingParts = [ordered]@{}
             foreach ($phase in $phaseDirectories.psbase.Keys) {
@@ -569,7 +713,7 @@ function Write-MssqlInstall {
             }
             $errs = $null
             $ast = Read-MssqlInstallSql -Sql $sql -Parser $parser -Errors ([ref]$errs)
-            Assert-MssqlSchemaInput -Sql $sql -Ast $ast -Path $rel
+            Assert-MssqlSchemaInput -Sql $sql -Ast $ast -Path $rel -Parser $parser -MetadataCalls $metadataCalls
             if (!$hasMemoryOptimizedDdl) { $hasMemoryOptimizedDdl = Test-MssqlMemoryOptimizedDdl $ast }
             if ($errs.Count) {
                 $main.Issues.Add("ScriptDom error $($errs[0].Number) at line $($errs[0].Line). Original SQL included unchanged.") | Out-Null
@@ -611,6 +755,7 @@ function Write-MssqlInstall {
                             elseif ($kind -eq 'AlterTableAddTableElementStatement' -and @($stmt.Definition.TableConstraints | Where-Object { $_ -is [Microsoft.SqlServer.TransactSql.ScriptDom.ForeignKeyConstraintDefinition] }).Count) { 'keys' }
                             elseif ($kind -eq 'AlterTableConstraintModificationStatement') { 'keys' }
                             elseif ($hasTableTriggers -and $kind -in @('CreateTriggerStatement', 'AlterTableTriggerModificationStatement', 'EnableDisableTriggerStatement')) { 'triggers' }
+                            elseif ($metadataCalls.ContainsKey($stmt)) { $metadataCalls[$stmt].Phase }
                             elseif ($kind -eq 'ExecuteStatement') { 'properties' }
                             else { 'main' }
                         }) | Sort-Object -Unique)
@@ -619,7 +764,7 @@ function Write-MssqlInstall {
                     $main.Issues.Add('Mixed SQL batch kept together; review execution order.') | Out-Null
                 }
                 $group = if ($groups.Count -eq 1) { $groups[0] }else { 'main' }
-                $triggerNames = [string[]]@(if ($hasTableTriggers) { Get-MssqlTriggerBatchName $stmts })
+                $triggerNames = [string[]]@(if ($hasTableTriggers) { Get-MssqlTriggerBatchName $stmts $metadataCalls })
                 $fromMain = $stmts[0].StartOffset -lt $mainLength
                 if ($group -eq 'main' -and $fromMain) { $inlineTriggerNames.UnionWith($triggerNames) }
                 $main.Batches.Add([pscustomobject]@{Group = $group; Ast = $batch; Text = $span.Text; Start = $span.Start; HasGo = $span.HasGo; TriggerNames = $triggerNames; FromMain = $fromMain })
@@ -717,6 +862,7 @@ function Write-MssqlInstall {
         $required = [Collections.Generic.HashSet[object]]::new()
         foreach ($ref in $visitor.RequiredNames) { $required.Add($ref) | Out-Null }
         foreach ($ref in $visitor.Names) {
+            if ($metadataCalls.ContainsKey($ref)) { continue }
             $tokens = @($ref.Identifiers | ForEach-Object Value)
             if ($tokens.Count) { $refs.Add([pscustomobject]@{Id = $tokens; Required = $required.Contains($ref) }) }
         }

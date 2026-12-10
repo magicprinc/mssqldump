@@ -135,7 +135,7 @@ try {
             $o.ScriptSchema = $true; $o.ScriptData = $false; $o.IncludeHeaders = $false
             $o.IncludeDatabaseContext = $false; $o.ScriptDrops = $false; $o.WithDependencies = $false
             $o.SchemaQualify = $true; $o.SchemaQualifyForeignKeysReferences = $true
-            $o.Permissions = $false; $o.ExtendedProperties = $true; $o.IncludeIfNotExists = $false
+            $o.Permissions = $false; $o.ExtendedProperties = $true; $o.IncludeIfNotExists = $false; $o.Bindings = $true
             # Keep indexes, constraints and triggers with their parent table or view.
             if ($folder -eq 'table' -or $folder -eq 'view') {
                 $o.DriAll = $true; $o.Indexes = $true; $o.Triggers = $true

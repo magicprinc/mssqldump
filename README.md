@@ -91,7 +91,7 @@ Put [Gitleaks](https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1) on `PA
 ./build.ps1 -InstallDependencies
 ```
 
-This runs static checks and Pester unit tests. GitHub Actions also pulls Microsoft SQL Server Developer for a round trip with a synthetic fixture. To run the same round trip against a disposable test instance, use `./build.ps1 -Integration -Server <server>` and give it the credentials of that instance if needed.
+This runs static checks and Pester unit tests. GitHub Actions also runs a round trip with the [synthetic schema](tests/Fixture.sql) on SQL Server Developer. It checks both installers against the source catalog and compares both re-exports with the original SQL files. The test instance needs In-Memory OLTP, and the fixture exercises Full-Text when it is installed. To run the same round trip against a disposable test instance, use `./build.ps1 -Integration -Server <server>` and give it the credentials of that instance if needed.
 
 The separate profile round trip is in tests/Invoke-ProfileE2E.ps1. Run it in a fresh disposable Linux PowerShell container sharing the network of a disposable SQL Server container. Pass the test server password through MSSQL_SA_PASSWORD and remove both containers afterwards.
 

@@ -51,8 +51,12 @@ if (!$connected) { throw 'Disposable SQL Server did not become ready.' }
 foreach ($dbName in 'Fixture', 'RestoredExport', 'RestoredDirect') {
     $null = Invoke-Sqlcmd @sql -Database master -Query "CREATE DATABASE [$dbName];"
 }
-$fixturePath = Join-Path $PSScriptRoot 'Fixture.sql'
-$null = Invoke-Sqlcmd @sql -Database Fixture -InputFile $fixturePath -Variable 'SourceDatabase=Fixture'
+$null = Invoke-Sqlcmd @sql -Database Fixture -Query @'
+CREATE SCHEMA lab;
+GO
+CREATE TABLE lab.Parent (ParentId int NOT NULL PRIMARY KEY);
+GO
+'@
 $escaped = $env:MSSQL_SA_PASSWORD.Replace("'", "''")
 $null = Invoke-Sqlcmd @sql -Database master -Query ("CREATE LOGIN FixtureLimited WITH PASSWORD=N'" + $escaped + "';")
 $null = Invoke-Sqlcmd @sql -Database Fixture -Query 'CREATE USER FixtureLimited FOR LOGIN FixtureLimited; DENY VIEW DEFINITION TO FixtureLimited;'

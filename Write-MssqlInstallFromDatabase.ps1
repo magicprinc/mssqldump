@@ -132,11 +132,12 @@ try {
     $o = $transfer.Options
     $o.IncludeDatabaseContext = $false; $o.IncludeHeaders = $false; $o.ScriptDrops = $false
     $o.SchemaQualify = $true; $o.SchemaQualifyForeignKeysReferences = $true
-    $o.Permissions = $false; $o.ExtendedProperties = $true
+    $o.Permissions = $false; $o.ExtendedProperties = $true; $o.Bindings = $true
     $o.DriAll = $true; $o.Indexes = $true; $o.Triggers = $true
     $o.FullTextIndexes = $true; $o.XmlIndexes = $true; $o.SpatialIndexes = $true
     $o.ScriptDataCompression = $true
-    $batches = @($transfer.ScriptTransfer() | Where-Object { ![string]::IsNullOrWhiteSpace($_) })
+    $batches = @(Convert-MssqlGraphIndex -Batches @($transfer.ScriptTransfer()) -Parser $parser |
+            Where-Object { ![string]::IsNullOrWhiteSpace($_) })
     if (!$batches.Count) { throw 'SMO returned no schema batches.' }
 
     # Report known three- and four-part references to other databases and servers.

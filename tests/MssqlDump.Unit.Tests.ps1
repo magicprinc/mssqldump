@@ -479,4 +479,138 @@ GO
             $warnings[0] | Should -Match '\(int\) = .+ \(bigint\)'
         }
     }
+
+    It 'keeps SMO trigger order after trigger creation exactly once when rebuilding the installer' {
+        $dump = Join-Path $TestDrive 'smo-trigger-order'
+        $rel = 'table/dbo.Items.Table.sql'
+        $null = Write-TestSqlFile -Root $dump -RelativePath $rel -Sql @'
+CREATE TABLE dbo.Items (Id int NOT NULL);
+GO
+CREATE TRIGGER dbo.TrFirst ON dbo.Items AFTER INSERT AS SELECT 1;
+GO
+EXEC sp_settriggerorder @triggername=N'[dbo].[TrFirst]', @order=N'First', @stmttype=N'INSERT';
+GO
+CREATE TRIGGER dbo.TrLast ON dbo.Items AFTER INSERT AS SELECT 1;
+GO
+EXEC sys.sp_settriggerorder @triggername=N'[dbo].[TrLast]', @order=N'Last', @stmttype=N'INSERT';
+GO
+'@
+        $result = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
+        $phasePath = Join-Path $dump "ref_triggers/$rel"
+        $triggerSql = [IO.File]::ReadAllText($phasePath)
+        $triggerSql | Should -Match '(?is)CREATE TRIGGER dbo\.TrFirst\b.*sp_settriggerorder @triggername=N''\[dbo\]\.\[TrFirst\]'''
+        $triggerSql | Should -Match '(?is)CREATE TRIGGER dbo\.TrLast\b.*sp_settriggerorder @triggername=N''\[dbo\]\.\[TrLast\]'''
+        [regex]::Matches($triggerSql, '\bsp_settriggerorder\b').Count | Should -Be 2
+        $result.WarningCount | Should -Be 0
+
+        $null = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
+        [IO.File]::ReadAllText($phasePath) | Should -BeExactly $triggerSql
+    }
+
+    It 'runs legacy SMO bindings after the table, standalone rule and default' {
+        $dump = Join-Path $TestDrive 'smo-legacy-bindings'
+        $table = 'table/dbo.Items.Table.sql'
+        $rule = 'rule/dbo.Positive.Rule.sql'
+        $default = 'default/dbo.One.Default.sql'
+        $null = Write-TestSqlFile -Root $dump -RelativePath $rule -Sql 'CREATE RULE dbo.Positive AS @value > 0;'
+        $null = Write-TestSqlFile -Root $dump -RelativePath $default -Sql 'CREATE DEFAULT dbo.One AS 1;'
+        $null = Write-TestSqlFile -Root $dump -RelativePath $table -Sql @'
+CREATE TABLE dbo.Items (Id int, Quantity int);
+GO
+EXEC sys.sp_bindefault @defname=N'[dbo].[One]', @objname=N'[dbo].[Items].[Quantity]', @futureonly='futureonly';
+GO
+EXEC sys.sp_bindrule @rulename=N'[dbo].[Positive]', @objname=N'[dbo].[Items].[Quantity]', @futureonly='futureonly';
+GO
+'@
+        $result = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
+        $manifest = @(Get-Content -LiteralPath $result.InstallPath)
+        $bindingPosition = [array]::IndexOf($manifest, ":r ""ref_properties/$table""")
+        $bindingPosition | Should -BeGreaterThan -1
+        foreach ($declaration in $table, $rule, $default) {
+            $position = [array]::IndexOf($manifest, ":r ""$declaration""")
+            $position | Should -BeGreaterThan -1
+            $position | Should -BeLessThan $bindingPosition
+        }
+        $sql = [IO.File]::ReadAllText((Join-Path $dump "ref_properties/$table"))
+        [regex]::Matches($sql, '\bsp_bindefault\b').Count | Should -Be 1
+        [regex]::Matches($sql, '\bsp_bindrule\b').Count | Should -Be 1
+        $result.WarningCount | Should -Be 0
+    }
+
+    It 'inlines one graph identity index and preserves additional indexes and SQL' {
+        $dump = Join-Path $TestDrive 'graph-index-order'
+        $node = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.Nodes.Table.sql' -Sql @'
+CREATE TABLE [dbo].[Nodes] ([Id] int NOT NULL) AS NODE ON [PRIMARY];
+GO
+CREATE UNIQUE NONCLUSTERED INDEX [GraphIdentity] ON [dbo].[Nodes] ($node_id)
+WITH (PAD_INDEX = OFF, STATISTICS_NORECOMPUTE = OFF, SORT_IN_TEMPDB = OFF, IGNORE_DUP_KEY = OFF, DROP_EXISTING = OFF, ONLINE = OFF, ALLOW_ROW_LOCKS = ON, ALLOW_PAGE_LOCKS = ON, OPTIMIZE_FOR_SEQUENTIAL_KEY = OFF) ON [PRIMARY];
+CREATE UNIQUE NONCLUSTERED INDEX [ExtraIdentity] ON [dbo].[Nodes] ($node_id);
+GO
+CREATE INDEX [ById] ON [dbo].[Nodes] ([Id]);
+GO
+'@
+        $edge = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.Edges.Table.sql' -Sql @'
+CREATE TABLE [dbo].[Edges] ([Id] int, INDEX [GraphIdentity] UNIQUE NONCLUSTERED ($edge_id)) AS EDGE;
+GO
+CREATE UNIQUE NONCLUSTERED INDEX [ExtraIdentity] ON [dbo].[Edges] ($edge_id);
+GO
+'@
+        $null = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
+        $nodeSql = [IO.File]::ReadAllText($node)
+        $edgeSql = [IO.File]::ReadAllText($edge)
+        $nodeSql | Should -Match '(?is)INDEX \[GraphIdentity\] UNIQUE NONCLUSTERED\s*\([$]node_id\).*AS NODE'
+        [regex]::Matches($nodeSql, '\[GraphIdentity\]').Count | Should -Be 1
+        [regex]::Matches($nodeSql, 'CREATE UNIQUE NONCLUSTERED INDEX \[ExtraIdentity\]').Count | Should -Be 1
+        $nodeSql | Should -Match 'CREATE INDEX \[ById\]'
+        $edgeSql | Should -Match 'INDEX \[GraphIdentity\] UNIQUE NONCLUSTERED'
+        [regex]::Matches($edgeSql, '\[GraphIdentity\]').Count | Should -Be 1
+        $edgeSql | Should -Match 'CREATE UNIQUE NONCLUSTERED INDEX \[ExtraIdentity\]'
+
+        $null = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
+        [IO.File]::ReadAllText($node) | Should -BeExactly $nodeSql
+        [IO.File]::ReadAllText($edge) | Should -BeExactly $edgeSql
+    }
+
+    It 'retains graph index clustering and included columns without a second index' {
+        $dump = Join-Path $TestDrive 'graph-index-options'
+        $node = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.WithIncludes.Table.sql' -Sql @'
+CREATE TABLE dbo.WithIncludes (Id int NOT NULL, Label int) AS NODE;
+GO
+CREATE UNIQUE NONCLUSTERED INDEX [IX_Graph] ON dbo.WithIncludes ($node_id) INCLUDE ([Label]);
+GO
+'@
+        $edge = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.WithClustered.Table.sql' -Sql @'
+CREATE TABLE dbo.WithClustered (Id int NOT NULL) AS EDGE;
+GO
+CREATE UNIQUE CLUSTERED INDEX [IX_Graph] ON dbo.WithClustered ($edge_id);
+GO
+'@
+        $null = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
+        $nodeSql = [IO.File]::ReadAllText($node)
+        $edgeSql = [IO.File]::ReadAllText($edge)
+        $nodeSql | Should -Match '(?is)INDEX \[IX_Graph\] UNIQUE NONCLUSTERED\s*\([$]node_id\)\s*INCLUDE \(\[Label\]\).*AS NODE'
+        $edgeSql | Should -Match '(?is)INDEX \[IX_Graph\] UNIQUE CLUSTERED\s*\([$]edge_id\).*AS EDGE'
+        [regex]::Matches($nodeSql, '\[IX_Graph\]').Count | Should -Be 1
+        [regex]::Matches($edgeSql, '\[IX_Graph\]').Count | Should -Be 1
+    }
+
+    It 'refuses <CaseName> in a schema package' -ForEach @(
+        @{ CaseName = 'an unrelated top-level procedure'; Sql = 'EXEC dbo.Unexpected;' }
+        @{ CaseName = 'a cross-database metadata call'; Sql = "EXEC OtherDb.sys.sp_bindrule @rulename=N'dbo.Positive', @objname=N'dbo.Items.Quantity';" }
+        @{ CaseName = 'a server-scope trigger call'; Sql = "EXEC sys.sp_settriggerorder @triggername=N'T', @order=N'First', @stmttype=N'LOGON', @namespace=N'SERVER';" }
+        @{ CaseName = 'a nested trigger-order call'; Sql = "IF 1=1 EXEC sys.sp_settriggerorder @triggername=N'dbo.T', @order=N'First', @stmttype=N'INSERT';" }
+        @{ CaseName = 'a variable binding target'; Sql = "EXEC sys.sp_bindrule @rulename=N'dbo.Positive', @objname=@target;" }
+        @{ CaseName = 'an unsupported trigger parameter'; Sql = "EXEC sys.sp_settriggerorder @triggername=N'dbo.T', @order=N'First', @stmttype=N'INSERT', @bogus=N'Y';" }
+        @{ CaseName = 'a return variable'; Sql = "EXEC @status = sys.sp_settriggerorder @triggername=N'dbo.T', @order=N'First', @stmttype=N'INSERT';" }
+        @{ CaseName = 'an outer EXEC option'; Sql = "EXEC sys.sp_settriggerorder @triggername=N'dbo.T', @order=N'First', @stmttype=N'INSERT' WITH RECOMPILE;" }
+        @{ CaseName = 'a four-part metadata call'; Sql = "EXEC TestLink.OtherDb.sys.sp_bindrule @rulename=N'dbo.Positive', @objname=N'dbo.Items.Quantity';" }
+        @{ CaseName = 'a linked-server command'; Sql = "EXEC (N'SELECT 1;') AT TestLink;" }
+    ) {
+        $dump = Join-Path $TestDrive 'refused-schema-call'
+        $sqlText = 'CREATE TABLE dbo.Items (Id int);' + [char]10 + 'GO' + [char]10 + $Sql
+        $null = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.Items.Table.sql' -Sql $sqlText
+        {
+            Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PlanOnly
+        } | Should -Throw '*Unexpected top-level EXEC*'
+    }
 }
