@@ -19,7 +19,7 @@ Download the source ZIP from the [latest release](https://github.com/magicprinc/
 Install-Module SqlServer -RequiredVersion 22.4.5.1 -Scope CurrentUser
 ```
 
-Give your SQL login `VIEW DEFINITION` on the source database. Point the exporter at a new or empty folder.
+Use a login without write permissions. Grant it `VIEW DEFINITION` on the source database and `SELECT` on `sys.sql_expression_dependencies` for dependency analysis. MSSQLDump requests `ApplicationIntent=ReadOnly` for source connections. SQL Server permissions enforce which operations the login can perform. Point the exporter at a new or empty folder.
 
 ```powershell
 $login = Get-Credential
@@ -29,9 +29,24 @@ $login = Get-Credential
 
 On Windows, omit `-Credential` to connect with your Windows account. Use `-LocalWindowsAuth` for the default local SQL Server instance. The default output is `./mssqldump/<Database>`. Run `Get-Command ./Export-MssqlDump.ps1 -Syntax` to see valid parameter sets.
 
+### Export several databases
+
+```powershell
+./Export-MssqlDump.ps1 -Profile Test -Database Orders,Billing -OutputDirectory './test-schemas'
+./Export-MssqlDump.ps1 -Profile Test -AllDatabases -OutputDirectory './all-test-schemas'
+```
+
+Batch exports run in alphabetical order and create one folder per database using its exact SQL Server name. `-AllDatabases` selects visible user databases and excludes `master`, `model`, `msdb`, and `tempdb`. If an export fails, the remaining databases are still attempted and the batch reports failure. Existing packages are never overwritten.
+
+Related SQL sits with its object. For example, `table/dbo.Order.Table.sql` and `table/dbo.Order.Table.keys.sql` share a folder. `Install.sql` runs each file in dependency order.
+
 On success, the exporter returns `Path`, `Install`, and `WarningsReport`. If the command fails, treat any files it left behind as incomplete and retry in a new empty folder.
 
+`-Security Roles` includes database roles, nested memberships, and permissions for roles and `public`. Installation issues these permissions as `dbo`. The grantor and future cascading revocations can differ from the source. `-Security Full` also includes database users and preserves the original grantors. Contained SQL users need separate credential provisioning. Use `-Security None` for schema without these database principals and permissions, including when a diagnostic identifies an unsupported delegation or conflicting role permissions.
+
 Keep the whole output folder. `Install.sql` includes the object files by relative path, and `Install.warnings.txt` lists unresolved or external references and parsing warnings.
+
+`Install.sql` and the batch separators MSSQLDump adds use LF on every platform. SQL definitions keep their original line endings, including those inside string literals.
 
 ## Save a connection profile
 
@@ -80,7 +95,6 @@ Reports flag legacy collations and suggest a newer collation where a known candi
 Pass the server, database, and a dedicated output folder explicitly. Supply a `PSCredential` from your environment's secret store, or use Windows authentication. Review the SQL diff and `Install.warnings.txt` before applying the package. Run installation as a separate step against a fresh database.
 
 - Use `Export-MssqlDump.ps1` for a Git-friendly export with an installer.
-- Use `Write-MssqlInstall` to rebuild an installer from saved files. Dot-source `Write-MssqlInstall.ps1` and use `-PlanOnly` to preview the order and warnings.
 - Use `Write-MssqlInstallFromDatabase.ps1` to assemble an installer directly from a source database. It writes `Install.dependencies.txt` alongside the package.
 
 ## Check the project
@@ -92,6 +106,8 @@ Put [Gitleaks](https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1) on `PA
 ```
 
 This runs static checks and Pester unit tests. GitHub Actions also runs a round trip with the [synthetic schema](tests/Fixture.sql) on SQL Server Developer. It checks both installers against the source catalog and compares both re-exports with the original SQL files. The test instance needs In-Memory OLTP, and the fixture exercises Full-Text when it is installed. To run the same round trip against a disposable test instance, use `./build.ps1 -Integration -Server <server>` and give it the credentials of that instance if needed.
+
+CI also compares the first export byte for byte with the [reference SQL files](tests/ExpectedExport). See [how to reproduce the reference](tests/README.md).
 
 The separate profile round trip is in tests/Invoke-ProfileE2E.ps1. Run it in a fresh disposable Linux PowerShell container sharing the network of a disposable SQL Server container. Pass the test server password through MSSQL_SA_PASSWORD and remove both containers afterwards.
 

@@ -2,10 +2,9 @@
 
 <#
 .SYNOPSIS
-Builds Install.sql and Install.warnings.txt from an exported schema.
+Writes a schema package using the order supplied by live SQL Server metadata.
 .DESCRIPTION
-The exporter calls this helper. It reads object SQL files, discovers dependencies,
-and orders object creation. It does not connect to SQL Server or execute SQL.
+The exporter passes object definitions and their order in memory.
 .NOTES
 Install.sql targets a new, empty database and runs with Invoke-Sqlcmd as dbo.
 Review warnings and external dependencies before installation. See README.md.
@@ -14,6 +13,11 @@ Review warnings and external dependencies before installation. See README.md.
 #requires -Version 7.3
 function ConvertTo-MssqlFileLabel([string]$Name) {
     $Name -replace '[<>:"/\\|?*\x00-\x1F]', '_'
+}
+
+function ConvertTo-MssqlIdentifier([string]$Name, $Parser) {
+    if ($Name -cmatch '\A[\p{L}_][\p{L}\p{Nd}_@$#]*\z' -and $Parser.ValidateIdentifier($Name)) { return $Name }
+    '[' + $Name.Replace(']', ']]') + ']'
 }
 
 function Get-MssqlFullTextPhase([string]$StatementType) {
@@ -106,15 +110,18 @@ function Test-MssqlMemoryOptimizedDdl($Ast) {
     return $false
 }
 
-function Get-MssqlInstallPreamble([bool]$MemoryOptimized) {
-    if ($MemoryOptimized) {
-        "IF @@TRANCOUNT <> 0 THROW 51002, 'Run the memory-optimized installation outside a transaction.', 1;"
+function Get-MssqlInstallPreamble([bool]$MemoryOptimized, [bool]$FullText) {
+    if ($MemoryOptimized -or $FullText) {
+        $kind = if ($MemoryOptimized) { 'memory-optimized' }else { 'Full-Text' }
+        "IF @@TRANCOUNT <> 0 THROW 51002, 'Run the $kind installation outside a transaction.', 1;"
         'SET IMPLICIT_TRANSACTIONS OFF;'
     }
     "IF ISNULL(USER_NAME(), N'') <> N'dbo' THROW 51001, 'Run as the owner (dbo) of the empty target database.', 1;"
     "IF DB_ID() <= 4 OR EXISTS (SELECT 1 FROM sys.objects WHERE is_ms_shipped=0) OR EXISTS (SELECT 1 FROM sys.types WHERE is_user_defined=1) THROW 51000, 'Select an empty, non-system target database.', 1;"
     if ($MemoryOptimized) {
         "IF NOT EXISTS (SELECT 1 FROM sys.filegroups AS fg JOIN sys.database_files AS f ON f.data_space_id=fg.data_space_id WHERE fg.type='FX' AND f.state=0) THROW 51003, 'Prepare a MEMORY_OPTIMIZED_DATA filegroup with an online container in the target database.', 1;"
+    }
+    if ($MemoryOptimized -or $FullText) {
         'SET NOCOUNT ON; SET XACT_ABORT ON;'
     } else {
         'SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION;'
@@ -129,18 +136,9 @@ function Initialize-MssqlInstallParser([string]$ScriptDomPath) {
     Add-Type -ReferencedAssemblies @($ScriptDomPath, (Join-Path $PSHOME 'ref\System.Collections.dll')) -CompilerOptions '/nowarn:1701' -TypeDefinition @'
 using System.Collections.Generic;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
-// Collect references, CTE names, aliases and qualified function names.
+// Collect references and JOINs for reporting and portable SQL.
 public sealed class MssqlInstallAstVisitor : TSqlFragmentVisitor {
- private static readonly HashSet<string> SystemTypes = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase) {
-     "sysname", "geometry", "geography", "hierarchyid"
- };
- private static readonly HashSet<string> OleProcedures = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase) {
-     "sp_OACreate", "sp_OADestroy", "sp_OAGetProperty", "sp_OAMethod", "sp_OAGetErrorInfo"
- };
  public readonly List<SchemaObjectName> Names = new List<SchemaObjectName>();
- public readonly List<SchemaObjectName> RequiredNames = new List<SchemaObjectName>();
- public readonly List<string> Aliases = new List<string>();
- public readonly List<string> Ctes = new List<string>();
  public readonly List<MultiPartIdentifier> FunctionTargets = new List<MultiPartIdentifier>();
  public readonly List<MultiPartIdentifier> QualifiedColumns = new List<MultiPartIdentifier>();
  public readonly List<QualifiedJoin> Joins = new List<QualifiedJoin>();
@@ -159,6 +157,9 @@ public sealed class MssqlInstallAstVisitor : TSqlFragmentVisitor {
  private static string QuoteIdentifier(string value) { return "[" + value.Replace("]", "]]") + "]"; }
  public static string ColumnKey(string schema, string table, string column) {
      return QuoteIdentifier(schema) + "." + QuoteIdentifier(table) + "." + QuoteIdentifier(column);
+ }
+ private static string JoinTableKey(string schema, string table) {
+     return schema + "\0" + table;
  }
  private static void AddJoinAlias(TableReference reference, Dictionary<string, NamedTableReference> aliases, string sourceDatabase) {
      if (reference is JoinTableReference nested) {
@@ -179,6 +180,10 @@ public sealed class MssqlInstallAstVisitor : TSqlFragmentVisitor {
          (name?.Identifiers.Count == 3 && !string.IsNullOrEmpty(name.SchemaIdentifier?.Value) &&
           string.Equals(name.DatabaseIdentifier?.Value, sourceDatabase, System.StringComparison.OrdinalIgnoreCase));
      aliases[spelling] = !aliases.ContainsKey(spelling) && local ? named : null;
+     if (aliased?.Alias == null && name?.SchemaIdentifier != null) {
+         string qualified = JoinTableKey(name.SchemaIdentifier.Value, spelling);
+         aliases[qualified] = !aliases.ContainsKey(qualified) && local ? named : null;
+     }
  }
  private static IEnumerable<BooleanComparisonExpression> JoinEqualities(BooleanExpression expression) {
      if (expression is BooleanComparisonExpression comparison && comparison.ComparisonType == BooleanComparisonType.Equals) {
@@ -199,10 +204,9 @@ public sealed class MssqlInstallAstVisitor : TSqlFragmentVisitor {
      if (parts == null || parts.Count < 2 || parts.Count > 4) return null;
      if (parts.Count == 4 && !string.Equals(parts[0].Value, sourceDatabase, System.StringComparison.OrdinalIgnoreCase)) return null;
      int qualifier = parts.Count - 2;
-     if (!aliases.TryGetValue(parts[qualifier].Value, out var table) || table == null) return null;
+     string tableKey = qualifier > 0 ? JoinTableKey(parts[qualifier - 1].Value, parts[qualifier].Value) : parts[qualifier].Value;
+     if (!aliases.TryGetValue(tableKey, out var table) || table == null) return null;
      var name = table.SchemaObject;
-     if (qualifier > 0 && (table.Alias != null || parts[qualifier - 1].Value != name.SchemaIdentifier.Value ||
-                          parts[qualifier].Value != name.BaseIdentifier.Value)) return null;
      string column = parts[qualifier + 1].Value;
      reference = parts[qualifier].Value + "." + column;
      if (qualifier > 0) reference = parts[qualifier - 1].Value + "." + reference;
@@ -229,33 +233,13 @@ public sealed class MssqlInstallAstVisitor : TSqlFragmentVisitor {
  public override void ExplicitVisit(OpenRowsetTableReference n) { Remote.Add("OPENROWSET provider; review outside this database"); base.ExplicitVisit(n); }
  public override void ExplicitVisit(AdHocTableReference n) { Remote.Add("OPENDATASOURCE provider; review outside this database"); base.ExplicitVisit(n); }
  public override void ExplicitVisit(BulkOpenRowset n) { Remote.Add("OPENROWSET BULK file; review outside this database"); base.ExplicitVisit(n); }
- // Track required references separately from the full reference list.
+ // Keep reference offsets for removing static source-database qualifiers.
  public override void ExplicitVisit(SchemaObjectName n) { Names.Add(n); base.ExplicitVisit(n); }
  public override void ExplicitVisit(ColumnReferenceExpression n) {
      if (n.MultiPartIdentifier?.Identifiers.Count == 4) QualifiedColumns.Add(n.MultiPartIdentifier);
      base.ExplicitVisit(n);
  }
  public override void ExplicitVisit(ExecuteInsertSource n) { InsertExecutions.Add(n); base.ExplicitVisit(n); }
- public override void ExplicitVisit(NamedTableReference n) { RequiredNames.Add(n.SchemaObject); if(n.Alias != null) Aliases.Add(n.Alias.Value); base.ExplicitVisit(n); }
- public override void ExplicitVisit(QueryDerivedTable n) { if(n.Alias != null) Aliases.Add(n.Alias.Value); base.ExplicitVisit(n); }
- public override void ExplicitVisit(ProcedureReference n) {
-     if (n.Name != null) {
-         var parts = n.Name.Identifiers;
-         var name = n.Name.BaseIdentifier.Value;
-         bool systemOle = parts.Count == 1 && OleProcedures.Contains(name);
-         bool dboOleError = parts.Count == 2 && parts[0].Value.Equals("dbo", System.StringComparison.OrdinalIgnoreCase) &&
-             name.Equals("sp_OAGetErrorInfo", System.StringComparison.OrdinalIgnoreCase);
-         if (!systemOle && !dboOleError) RequiredNames.Add(n.Name);
-     }
-     base.ExplicitVisit(n);
- }
- public override void ExplicitVisit(UserDataTypeReference n) {
-     if (n.Name.Identifiers.Count != 1 || !SystemTypes.Contains(n.Name.BaseIdentifier.Value)) {
-         RequiredNames.Add(n.Name);
-     }
-     base.ExplicitVisit(n);
- }
- public override void ExplicitVisit(CommonTableExpression n) { Ctes.Add(n.ExpressionName.Value); base.ExplicitVisit(n); }
  // Record the qualified name of a function call separately.
  public override void ExplicitVisit(FunctionCall n) {
   var t = n.CallTarget as MultiPartIdentifierCallTarget;
@@ -299,6 +283,31 @@ function Read-MssqlInstallSql([string]$Sql, $Parser, [ref]$Errors) {
     }
     if (!$expectedEnds.Count) { $Errors.Value = $remaining; return $candidate }
     return $ast
+}
+
+function ConvertTo-MssqlScopedPermission([string]$Sql, $Parser, $Principals) {
+    if ($Sql -notmatch '\A\s*(?:GRANT|DENY|REVOKE)\b') { return $Sql }
+    $errors = $null
+    $tree = Read-MssqlInstallSql -Sql $Sql -Parser $Parser -Errors ([ref]$errors)
+    $statements = @($tree.Batches.Statements)
+    if ($errors.Count -or $statements.Count -ne 1 -or !$statements[0].Principals.Count) {
+        throw 'SMO returned a permission statement whose grantee scope could not be verified.'
+    }
+    $kept = 0
+    foreach ($principal in $statements[0].Principals) {
+        $name = if ($principal.Identifier) { $principal.Identifier.Value } else { [string]$principal.PrincipalType }
+        if (!$Principals -or $Principals.Contains($name) -or $name -ieq 'public') { $kept++ }
+    }
+    if (!$kept) { return }
+    if ($kept -ne $statements[0].Principals.Count) { throw 'SMO combined roles and users in one permission statement.' }
+    $grantor = $statements[0].AsClause
+    if ($grantor -and $grantor.Value -cne 'dbo') {
+        if (!$Principals) {
+            throw 'Delegated object permissions require explicit grant ordering. Use -Security None for a package without permissions.'
+        }
+        return $Sql.Remove($grantor.StartOffset, $grantor.FragmentLength).Insert($grantor.StartOffset, 'dbo')
+    }
+    return $Sql
 }
 
 function Get-MssqlUnqualifiedModuleName($Ast) {
@@ -357,11 +366,9 @@ function Convert-MssqlSelfReferenceText([string]$Sql, $Ast, [int]$Origin, [strin
     return $Sql
 }
 
-function Get-MssqlTriggerBatchName($Statements, $MetadataCalls) {
+function Get-MssqlTriggerBatchName($Statements) {
     foreach ($statement in $Statements) {
-        if ($MetadataCalls.ContainsKey($statement) -and $MetadataCalls[$statement].Trigger) {
-            $MetadataCalls[$statement].Trigger
-        } elseif ($statement -is [Microsoft.SqlServer.TransactSql.ScriptDom.TriggerStatementBody]) {
+        if ($statement -is [Microsoft.SqlServer.TransactSql.ScriptDom.TriggerStatementBody]) {
             $statement.Name.BaseIdentifier.Value
         } elseif ($statement -is [Microsoft.SqlServer.TransactSql.ScriptDom.EnableDisableTriggerStatement] -or
             $statement -is [Microsoft.SqlServer.TransactSql.ScriptDom.AlterTableTriggerModificationStatement]) {
@@ -417,16 +424,21 @@ function Convert-MssqlGraphIndex([string[]]$Batches, $Parser) {
                         $_ -is [Microsoft.SqlServer.TransactSql.ScriptDom.UniqueConstraintDefinition]
                     })
                 if (!($inline | Where-Object { $_.Columns.Count -eq 1 -and $_.Columns[0].Column.ColumnType -eq $identity })) {
-                    $tables[$key] = [pscustomobject]@{ Batch = $i; Offset = $stmt.Definition.StartOffset + $stmt.Definition.FragmentLength; Identity = $identity }
+                    $tables[$key] = [pscustomobject]@{
+                        Batch = $i; Offset = $stmt.Definition.StartOffset + $stmt.Definition.FragmentLength; Identity = $identity
+                        Columns = @($stmt.Definition.ColumnDefinitions | ForEach-Object { $_.ColumnIdentifier.Value })
+                    }
                 }
             } elseif ($stmt -is [Microsoft.SqlServer.TransactSql.ScriptDom.CreateIndexStatement] -and $stmt.Unique -and
                 $stmt.Columns.Count -eq 1 -and !$stmt.FilterPredicate -and
                 !$stmt.FileStreamOn -and $stmt.OnName.Identifiers.Count -eq 2) {
                 $key = $stmt.OnName.Identifiers.Value -join [char]0
                 if (!$tables.ContainsKey($key) -or $stmt.Columns[0].Column.ColumnType -ne $tables[$key].Identity) { continue }
+                $table = $tables[$key]
+                # An INCLUDE column added by a later ALTER TABLE is unavailable in CREATE TABLE.
+                if ($stmt.IncludeColumns | Where-Object { $_.ColumnType -eq 'Regular' -and [Array]::IndexOf($table.Columns, $_.MultiPartIdentifier.Identifiers[-1].Value) -lt 0 }) { continue }
                 $clause = Get-MssqlInlineGraphIndexSql -Index $stmt -Sql $sql
                 if (!$clause) { continue }
-                $table = $tables[$key]
                 # SQL Server generates its own unique graph index if CREATE TABLE has none.
                 $edits.Add([pscustomobject]@{ Batch = $table.Batch; Offset = $table.Offset; Length = 0; Text = ", $clause" })
                 $edits.Add([pscustomobject]@{ Batch = $i; Offset = $stmt.StartOffset; Length = $stmt.FragmentLength; Text = '' })
@@ -465,33 +477,14 @@ function Get-MssqlBatchSpan([string]$Sql, $Ast) {
         $start = $end
     }
 }
-# The exporter calls this function; PlanOnly checks the plan without writing.
-function ConvertTo-MssqlInstallStep([string]$Path, [string]$Phase, [int]$Rank, [string]$Schema, [string]$Key) {
+# Keep logical step identities independent of the paths of separated batches.
+function ConvertTo-MssqlInstallStep([string]$Path, [string]$Phase, [string]$Schema) {
     [pscustomobject]@{
-        Id="$Path#$Phase"; Path=$Path; Phase=$Phase; Rank=$Rank; Schema=$Schema; Key=$Key
-        Deps    =[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        Id="$Path#$Phase"; Path=$Path; Phase=$Phase; Schema=$Schema
         Issues  =[Collections.Generic.HashSet[string]]::new()
         Sql     =[Collections.Generic.List[string]]::new()
         Batches =[Collections.Generic.List[object]]::new()
-        IncludePath=''; Unchanged=$true
-    }
-}
-
-function Get-MssqlExecutableStatement($Statement) {
-    if (!$Statement) { return }
-    $Statement
-    switch ($Statement.GetType().Name) {
-        'BeginEndBlockStatement' { foreach ($child in $Statement.StatementList.Statements) { Get-MssqlExecutableStatement $child } }
-        'IfStatement' {
-            Get-MssqlExecutableStatement $Statement.ThenStatement
-            if ($Statement.ElseStatement) { Get-MssqlExecutableStatement $Statement.ElseStatement }
-        }
-        'WhileStatement' { Get-MssqlExecutableStatement $Statement.Statement }
-        'TryCatchStatement' {
-            foreach ($child in @($Statement.TryStatements.Statements) + @($Statement.CatchStatements.Statements)) {
-                Get-MssqlExecutableStatement $child
-            }
-        }
+        IncludePath=''; Unchanged=$true; Original=''; SourceRank=0; DdlTrigger=$false
     }
 }
 
@@ -554,272 +547,135 @@ function Get-MssqlSchemaMetadataCall($Statement, $Parser) {
     }
 }
 
-function Assert-MssqlSchemaInput([string]$Sql, $Ast, [string]$Path, $Parser, $MetadataCalls) {
-    foreach ($token in $Ast.ScriptTokenStream) {
-        if ($token.TokenType -notin @('Colon', 'Bang')) { continue }
-        $start = 1 + [Math]::Max($Sql.LastIndexOf([char]10, $token.Offset), $Sql.LastIndexOf([char]13, $token.Offset))
-        if ([string]::IsNullOrWhiteSpace($Sql.Substring($start, $token.Offset - $start))) {
-            throw "SQLCMD commands are not allowed in object files: $Path (line $($token.Line))."
-        }
-    }
-    $topLevel = @($Ast.Batches.Statements)
-    foreach ($stmt in ($topLevel | ForEach-Object { Get-MssqlExecutableStatement $_ })) {
-        $kind = $stmt.GetType().Name
-        if ($kind -match '^(Use|BeginTransaction|CommitTransaction|RollbackTransaction|SaveTransaction|CreateDatabase|AlterDatabase.*|Drop.*|Insert|Update|Delete|Merge|TruncateTable|Grant|Deny|Revoke|CreateLogin|AlterLogin.*|CreateServerRole|AlterServerRole|CreateEndpoint|AlterEndpoint|AlterServerConfiguration.*|CreateServerAudit(?:Specification)?|AlterServerAudit(?:Specification)?|AlterResourceGovernor|(?:Create|Alter)(?:External)?ResourcePool|(?:Create|Alter)WorkloadGroup|(?:Create|Alter)AvailabilityGroup)Statement$' -or
-            ($kind -eq 'SelectStatement' -and $stmt.Into) -or
-            ($kind -in @('CreateTriggerStatement', 'CreateOrAlterTriggerStatement', 'AlterTriggerStatement', 'EnableDisableTriggerStatement') -and $stmt.TriggerObject.TriggerScope -eq 'AllServer') -or
-            ($kind -in @('CreateEventSessionStatement', 'AlterEventSessionStatement') -and $stmt.SessionScope -eq 'Server') -or
-            ($kind -eq 'AlterAuthorizationStatement' -and !$stmt.ToSchemaOwner)) {
-            throw "Statement outside a schema-only installation: $kind in $Path."
-        }
-        if ($kind -eq 'ExecuteStatement') {
-            $spec = $stmt.ExecuteSpecification
-            $entity = $spec.ExecutableEntity
-            $name = if ($entity -is [Microsoft.SqlServer.TransactSql.ScriptDom.ExecutableProcedureReference] -and
-                $entity.ProcedureReference.ProcedureReference) { $entity.ProcedureReference.ProcedureReference.Name }
-            if (!$spec.LinkedServer -and $name -and $name.BaseIdentifier.Value -ieq 'sp_addextendedproperty' -and
-                ($name.Identifiers.Count -eq 1 -or ($name.Identifiers.Count -eq 2 -and $name.SchemaIdentifier.Value -ieq 'sys'))) { continue }
-            $call = if ($stmt -in $topLevel) { Get-MssqlSchemaMetadataCall -Statement $stmt -Parser $Parser }
-            if (!$call) { throw "Unexpected top-level EXEC in $Path." }
-            # Phase planning uses the statement; dependency analysis uses its procedure name.
-            $MetadataCalls[$stmt] = $call
-            $MetadataCalls[$call.Procedure] = $call
-        }
-    }
-}
-
-function Publish-MssqlInstallPackage([string[]]$Paths, $Writes, [Text.Encoding]$Encoding) {
-    $staged = [Collections.Generic.List[object]]::new()
-    $published = $false
-    try {
-        foreach ($path in $Paths) {
-            $directory = [IO.Path]::GetDirectoryName($path)
-            $null = [IO.Directory]::CreateDirectory($directory)
-            $temporary = Join-Path $directory ('.mssqldump-' + [Guid]::NewGuid().ToString('N'))
-            $entry = [pscustomobject]@{
-                Path = $path; Temporary = $temporary; Backup = $temporary + '.bak'
-                Replaced = $false; Created = $false
-            }
-            $staged.Add($entry)
-            [IO.File]::WriteAllText($temporary, $Writes[$path], $Encoding)
-        }
-
-        # Replace in the same directory and keep the previous bytes until the manifest succeeds.
-        foreach ($entry in $staged) {
-            if ([IO.File]::Exists($entry.Path)) {
-                [IO.File]::Replace($entry.Temporary, $entry.Path, $entry.Backup)
-                $entry.Replaced = $true
-            } else {
-                [IO.File]::Move($entry.Temporary, $entry.Path)
-                $entry.Created = $true
-            }
-        }
-        $published = $true
-    } catch {
-        for ($i = $staged.Count - 1; $i -ge 0; $i--) {
-            $entry = $staged[$i]
-            try {
-                if ($entry.Replaced -or [IO.File]::Exists($entry.Backup)) {
-                    [IO.File]::Move($entry.Backup, $entry.Path, $true)
-                } elseif ($entry.Created) {
-                    [IO.File]::Delete($entry.Path)
-                }
-            } catch {
-                Write-Warning "Could not roll back $($entry.Path). Any backup is retained at $($entry.Backup)." -WarningAction Continue
-            }
-        }
-        throw
-    } finally {
-        foreach ($entry in $staged) {
-            $cleanup = @($entry.Temporary)
-            if ($published) { $cleanup += $entry.Backup }
-            foreach ($path in $cleanup) {
-                try { [IO.File]::Delete($path) }
-                catch { Write-Warning "Could not remove temporary file: $path." -WarningAction Continue }
-            }
-        }
-    }
-}
-
 function Write-MssqlInstall {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$DumpPath,
         [Parameter(Mandatory)][string]$SourceDatabase,
         [Parameter(Mandatory)][string]$ScriptDomPath,
-        [switch]$PlanOnly,
-        [switch]$PrepareFiles,
-        [string]$OutputPath,
-        [Alias('KnownDeferrals')][hashtable]$KnownWarnings = @{},
-        $DiagnosticContext
+        $DiagnosticContext,
+        [Parameter(Mandatory)][object[]]$SourceObjects,
+        [ValidateSet('Install.warnings.txt', 'Install.dependencies.txt')][string]$ReportName = 'Install.warnings.txt',
+        [string[]]$QualifiedReferences = @(),
+        [string[]]$EnabledDdlTriggers = @(),
+        [string[]]$DatabasePermissions = @()
     )
-    # Read strict UTF-8. Rank orders only independent steps.
+    # Write UTF-8 without a BOM and preserve the original SQL text.
     Initialize-MssqlInstallParser $ScriptDomPath
     $root = (Get-Item -LiteralPath $DumpPath -Force -ErrorAction Stop).FullName
     $enc = [Text.UTF8Encoding]::new($false, $true)
     $parser = [Microsoft.SqlServer.TransactSql.ScriptDom.TSql160Parser]::new($true)
-    $rank = @{schema = 0; type = 10; xmlschema = 10; seq = 10; rule = 10; default = 10; partition = 15; table = 30; udf = 20; view = 40; sp = 50; synonym = 35; trigger = 70; securitypolicy = 75; fulltext = 85 }
-    $lateRank = @{keys = 60; triggers = 70; properties = 80; fulltext = 90 }
-    $phaseDirectories = [ordered]@{}
-    $legacyLayout = [IO.Directory]::Exists((Join-Path $root '_late'))
-    foreach ($phase in 'keys', 'triggers', 'properties', 'fulltext') {
-        $phaseDirectories[$phase] = if ($legacyLayout) { Join-Path '_late' $phase }else { "ref_$phase" }
-    }
-    $defaultSchemas = @('dbo', 'guest', 'sys', 'INFORMATION_SCHEMA', 'db_owner', 'db_accessadmin', 'db_securityadmin', 'db_ddladmin', 'db_backupoperator', 'db_datareader', 'db_datawriter', 'db_denydatareader', 'db_denydatawriter')
-    $map = @{}
     $nodes = [Collections.Generic.List[object]]::new()
-    $metadataCalls = [Collections.Generic.Dictionary[object, object]]::new()
     $usesOwnName = $false
     $hasMemoryOptimizedDdl = $false
-    # Expected folders match the groups created by the exporter.
-    $dirs = @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction Stop)
-    foreach ($dir in $dirs) {
-        if (!$rank.ContainsKey($dir.Name)) { continue }
-        foreach ($f in Get-ChildItem -LiteralPath $dir.FullName -File -Filter '*.sql' -ErrorAction Stop) {
-            $rel = [IO.Path]::GetRelativePath($root, $f.FullName)
-            $base = $f.BaseName -replace '\.[^.]+$', ''
-            $folder = $dir.Name
-            $schema = ''
-            $short = $base
-            # Derive schema and object name from the filename for dependency lookup.
-            if ($folder -in @('type', 'xmlschema', 'seq', 'rule', 'default', 'table', 'udf', 'view', 'sp', 'synonym', 'securitypolicy') -and $base.Contains('.')) {
-                $schema = $base.Substring(0, $base.IndexOf('.'))
-                $short = $base.Substring($schema.Length + 1)
-            }
-            $key = if ($schema) { "$schema.$short" }else { $short }
-            $main = ConvertTo-MssqlInstallStep -Path $rel -Phase 'main' -Rank $rank[$folder] -Schema $schema -Key $key
-            $nodes.Add($main)
-            if ($KnownWarnings.ContainsKey($key)) { $main.Issues.Add([string]$KnownWarnings[$key]) | Out-Null }
-            $lookup = if ($folder -eq 'schema') { "schema:$key" }elseif ($folder -eq 'fulltext') { "fulltext:$($f.BaseName)" }else { $key }
-            if (!$map.ContainsKey($lookup)) { $map[$lookup] = [Collections.Generic.List[object]]::new() }
-            $map[$lookup].Add($main)
-            $sql = [IO.File]::ReadAllText($f.FullName, $enc)
-            if ($folder -eq 'table' -and $sql -match '\bAS\s+(?:NODE|EDGE)\b') {
-                $rewritten = Convert-MssqlGraphIndex -Batches @($sql) -Parser $parser
-                $main.Unchanged = $rewritten -ceq $sql
-                $sql = $rewritten
-            }
-            $mainLength = $sql.Length
-            $existingParts = [ordered]@{}
-            foreach ($phase in $phaseDirectories.psbase.Keys) {
-                $part = Join-Path $root (Join-Path $phaseDirectories[$phase] $rel)
-                try {
-                    $partSql = [IO.File]::ReadAllText($part, $enc)
-                } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
-                    continue
-                }
-                $existingParts[$phase] = $part
-                $sql += [char]10 + $partSql
-            }
-            $errs = $null
-            $ast = Read-MssqlInstallSql -Sql $sql -Parser $parser -Errors ([ref]$errs)
-            Assert-MssqlSchemaInput -Sql $sql -Ast $ast -Path $rel -Parser $parser -MetadataCalls $metadataCalls
-            if (!$hasMemoryOptimizedDdl) { $hasMemoryOptimizedDdl = Test-MssqlMemoryOptimizedDdl $ast }
-            if ($errs.Count) {
-                $main.Issues.Add("ScriptDom error $($errs[0].Number) at line $($errs[0].Line). Original SQL included unchanged.") | Out-Null
-                $main.IncludePath = $f.FullName
-                foreach ($phase in $existingParts.psbase.Keys) {
-                    $partStep = ConvertTo-MssqlInstallStep -Path $rel -Phase $phase -Rank $lateRank[$phase] -Schema $schema -Key $key
-                    $partStep.IncludePath = $existingParts[$phase]
-                    $null = $partStep.Deps.Add($main.Id)
-                    $nodes.Add($partStep)
-                }
-                continue
-            }
-            # Keep batches intact; GO boundaries can matter to SQL Server.
-            $stage = @{main = $main }
-            $hasTableTriggers = $folder -in @('table', 'view')
-            $inlineTriggerNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-            foreach ($span in (Get-MssqlBatchSpan $sql $ast)) {
-                $batch = $span.Ast
-                $stmts = @($batch.Statements)
-                if (!$stmts.Count) { continue }
-                $groups = @(@(foreach ($stmt in $stmts) {
-                            $kind = $stmt.GetType().Name
-                            if ($kind -eq 'CreatePartitionFunctionStatement') { $main.Rank = $rank['partition'] - 1 }
-                            $ftPhase = Get-MssqlFullTextPhase $kind
-                            $allowed = '^(Create(Schema|Table|Procedure|Function|View|Trigger|Index|XmlIndex|SpatialIndex|ColumnStoreIndex|Sequence|Rule|Default|Synonym|XmlSchemaCollection|PartitionFunction|PartitionScheme|TypeTable|TypeUddt|TypeUdt|SecurityPolicy)|AlterSecurityPolicy|AlterTable(AddTableElement|ConstraintModification|TriggerModification|AlterColumn|Set)|CreateOrAlterTrigger|AlterTrigger|EnableDisableTrigger|PredicateSet|AlterAuthorization|Execute)Statement$'
-                            if ($kind -notmatch $allowed -and !$ftPhase) {
-                                $main.Issues.Add("Unclassified schema statement: $kind.") | Out-Null
-                            }
-                            if ($kind -eq 'CreateTableStatement') {
-                                # Separate foreign keys can run later; do not rewrite inline constraints.
-                                $cs = @($stmt.Definition.TableConstraints) + @(foreach ($col in $stmt.Definition.ColumnDefinitions) { $col.Constraints })
-                                if (@($cs | Where-Object { $_ -is [Microsoft.SqlServer.TransactSql.ScriptDom.ForeignKeyConstraintDefinition] }).Count) {
-                                    $main.Issues.Add('Inline foreign key needs a separate ALTER TABLE before this table can be installed.') | Out-Null
-                                }
-                            }
-                            # Run additional steps after the parent object is created.
-                            if ($kind -eq 'PredicateSetStatement') { 'set' }
-                            elseif ($ftPhase -eq 2) { 'fulltext' }
-                            elseif ($kind -eq 'AlterTableAddTableElementStatement' -and @($stmt.Definition.TableConstraints | Where-Object { $_ -is [Microsoft.SqlServer.TransactSql.ScriptDom.ForeignKeyConstraintDefinition] }).Count) { 'keys' }
-                            elseif ($kind -eq 'AlterTableConstraintModificationStatement') { 'keys' }
-                            elseif ($hasTableTriggers -and $kind -in @('CreateTriggerStatement', 'AlterTableTriggerModificationStatement', 'EnableDisableTriggerStatement')) { 'triggers' }
-                            elseif ($metadataCalls.ContainsKey($stmt)) { $metadataCalls[$stmt].Phase }
-                            elseif ($kind -eq 'ExecuteStatement') { 'properties' }
-                            else { 'main' }
-                        }) | Sort-Object -Unique)
-                # Keep mixed batches intact in the main phase.
-                if ($groups.Count -ne 1) {
-                    $main.Issues.Add('Mixed SQL batch kept together; review execution order.') | Out-Null
-                }
-                $group = if ($groups.Count -eq 1) { $groups[0] }else { 'main' }
-                $triggerNames = [string[]]@(if ($hasTableTriggers) { Get-MssqlTriggerBatchName $stmts $metadataCalls })
-                $fromMain = $stmts[0].StartOffset -lt $mainLength
-                if ($group -eq 'main' -and $fromMain) { $inlineTriggerNames.UnionWith($triggerNames) }
-                $main.Batches.Add([pscustomobject]@{Group = $group; Ast = $batch; Text = $span.Text; Start = $span.Start; HasGo = $span.HasGo; TriggerNames = $triggerNames; FromMain = $fromMain })
-            }
-            $fileBatches = @($main.Batches.ToArray())
-            $main.Batches.Clear()
-            if ($inlineTriggerNames.Count) {
-                # A batch naming several triggers links their ordering. An ALL operation links every trigger.
-                $candidates = @($fileBatches | Where-Object { $_.Group -eq 'triggers' -and $_.FromMain })
-                $previousCount = -1
-                while (!$inlineTriggerNames.Contains('') -and $previousCount -ne $inlineTriggerNames.Count) {
-                    $previousCount = $inlineTriggerNames.Count
-                    foreach ($batch in $candidates) {
-                        if ($batch.TriggerNames -contains '' -or $inlineTriggerNames.Overlaps($batch.TriggerNames)) {
-                            $inlineTriggerNames.UnionWith($batch.TriggerNames)
+    foreach ($entry in $SourceObjects) {
+        $rel = $entry.Path
+        $folder = $entry.Folder
+        $schema = $entry.Schema
+        $main = ConvertTo-MssqlInstallStep -Path $rel -Phase 'main' -Schema $schema
+        $main.Original = $entry.Sql
+        $main.SourceRank = $entry.Rank
+        $main.DdlTrigger = $entry.Urn.Type -eq 'DdlTrigger'
+        $nodes.Add($main)
+        $sql = $entry.Sql
+        if ($folder -eq 'table' -and $sql -match '\bAS\s+(?:NODE|EDGE)\b') {
+            $rewritten = Convert-MssqlGraphIndex -Batches @($sql) -Parser $parser
+            $main.Unchanged = $rewritten -ceq $sql
+            $sql = $rewritten
+        }
+        $errs = $null
+        $ast = Read-MssqlInstallSql -Sql $sql -Parser $parser -Errors ([ref]$errs)
+        if (!$hasMemoryOptimizedDdl) { $hasMemoryOptimizedDdl = Test-MssqlMemoryOptimizedDdl $ast }
+        if ($errs.Count) {
+            $main.Issues.Add("ScriptDom error $($errs[0].Number) at line $($errs[0].Line). Original SQL included unchanged.") | Out-Null
+            $main.Sql.Add($entry.Sql)
+            continue
+        }
+        # Keep batches intact; GO boundaries can matter to SQL Server.
+        $stage = @{main = $main }
+        $hasTableTriggers = $folder -in @('table', 'view')
+        $inlineTriggerNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($span in (Get-MssqlBatchSpan $sql $ast)) {
+            $batch = $span.Ast
+            $stmts = @($batch.Statements)
+            if (!$stmts.Count) { continue }
+            $groups = @(@(foreach ($stmt in $stmts) {
+                        $kind = $stmt.GetType().Name
+                        $ftPhase = Get-MssqlFullTextPhase $kind
+                        $allowed = '^(Create(Schema|Table|Procedure|Function|View|Trigger|Index|XmlIndex|SpatialIndex|ColumnStoreIndex|Sequence|Rule|Default|Synonym|XmlSchemaCollection|PartitionFunction|PartitionScheme|TypeTable|TypeUddt|TypeUdt|SecurityPolicy|Role|User)|AlterSecurityPolicy|AlterTable(AddTableElement|ConstraintModification|TriggerModification|AlterColumn|Set)|CreateOrAlterTrigger|AlterTrigger|EnableDisableTrigger|PredicateSet|AlterAuthorization|Execute|Grant|Deny|Revoke|AlterRole)Statement$'
+                        if ($kind -notmatch $allowed -and !$ftPhase) {
+                            $main.Issues.Add("Unclassified schema statement: $kind.") | Out-Null
                         }
+                        if ($kind -eq 'CreateTableStatement') {
+                            # Separate foreign keys can run later; do not rewrite inline constraints.
+                            $cs = @($stmt.Definition.TableConstraints) + @(foreach ($col in $stmt.Definition.ColumnDefinitions) { $col.Constraints })
+                            if (@($cs | Where-Object { $_ -is [Microsoft.SqlServer.TransactSql.ScriptDom.ForeignKeyConstraintDefinition] }).Count) {
+                                $main.Issues.Add('Inline foreign key needs a separate ALTER TABLE before this table can be installed.') | Out-Null
+                            }
+                        }
+                        # Run additional steps after the parent object is created.
+                        if ($main.DdlTrigger) { 'main' }
+                        elseif ($kind -eq 'PredicateSetStatement') { 'set' }
+                        elseif ($kind -in 'GrantStatement', 'DenyStatement', 'RevokeStatement', 'AlterRoleStatement') { 'security' }
+                        elseif ($ftPhase -eq 2) { 'fulltext' }
+                        elseif ($kind -eq 'AlterTableAddTableElementStatement' -and @($stmt.Definition.TableConstraints | Where-Object { $_ -is [Microsoft.SqlServer.TransactSql.ScriptDom.ForeignKeyConstraintDefinition] }).Count) { 'keys' }
+                        elseif ($kind -eq 'AlterTableConstraintModificationStatement') { 'keys' }
+                        elseif ($hasTableTriggers -and $kind -in @('CreateTriggerStatement', 'AlterTableTriggerModificationStatement', 'EnableDisableTriggerStatement')) { 'triggers' }
+                        elseif ($kind -eq 'ExecuteStatement') {
+                            $call = Get-MssqlSchemaMetadataCall -Statement $stmt -Parser $parser
+                            if ($call) { $call.Phase } else { 'properties' }
+                        } else { 'main' }
+                    }) | Sort-Object -Unique)
+            # Keep mixed batches intact in the main phase.
+            if ($groups.Count -ne 1) {
+                $main.Issues.Add('Mixed SQL batch kept together; review execution order.') | Out-Null
+            }
+            $group = if ($groups.Count -eq 1) { $groups[0] }else { 'main' }
+            $triggerNames = [string[]]@(if ($hasTableTriggers) { Get-MssqlTriggerBatchName $stmts })
+            if ($group -eq 'main') { $inlineTriggerNames.UnionWith($triggerNames) }
+            $main.Batches.Add([pscustomobject]@{Group = $group; Ast = $batch; Text = $span.Text; Start = $span.Start; HasGo = $span.HasGo; TriggerNames = $triggerNames })
+        }
+        $fileBatches = @($main.Batches.ToArray())
+        $main.Batches.Clear()
+        if ($inlineTriggerNames.Count) {
+            # A batch naming several triggers links their ordering. An ALL operation links every trigger.
+            $candidates = @($fileBatches | Where-Object { $_.Group -eq 'triggers' })
+            $previousCount = -1
+            while (!$inlineTriggerNames.Contains('') -and $previousCount -ne $inlineTriggerNames.Count) {
+                $previousCount = $inlineTriggerNames.Count
+                foreach ($batch in $candidates) {
+                    if ($batch.TriggerNames -contains '' -or $inlineTriggerNames.Overlaps($batch.TriggerNames)) {
+                        $inlineTriggerNames.UnionWith($batch.TriggerNames)
                     }
                 }
-                foreach ($batch in $candidates) {
-                    if ($inlineTriggerNames.Contains('') -or $inlineTriggerNames.Overlaps($batch.TriggerNames)) { $batch.Group = 'main' }
-                }
             }
-            # SET options belong to the following batch, especially a separate CREATE TRIGGER.
-            $sets = [Collections.Generic.List[object]]::new()
-            foreach ($batch in $fileBatches) {
-                if ($batch.Group -eq 'set') { $sets.Add($batch); continue }
-                $group = $batch.Group
-                if (!$stage.ContainsKey($group)) {
-                    $n = ConvertTo-MssqlInstallStep -Path $rel -Phase $group -Rank $lateRank[$group] -Schema $schema -Key $key
-                    $n.Deps.Add($main.Id) | Out-Null
-                    $stage[$group] = $n
-                    $nodes.Add($n)
-                }
-                $step = $stage[$group]
-                foreach ($setting in $sets) { $step.Batches.Add($setting) }
-                $sets.Clear()
-                $step.Batches.Add($batch)
-            }
-            foreach ($setting in $sets) { $main.Batches.Add($setting) }
-            # Extended properties can refer to constraints or triggers.
-            if ($stage.ContainsKey('properties')) {
-                foreach ($group in @('keys', 'triggers')) { if ($stage.ContainsKey($group)) { $stage['properties'].Deps.Add($stage[$group].Id) | Out-Null } }
+            foreach ($batch in $candidates) {
+                if ($inlineTriggerNames.Contains('') -or $inlineTriggerNames.Overlaps($batch.TriggerNames)) { $batch.Group = 'main' }
             }
         }
+        # SET options belong to the following batch, especially a separate CREATE TRIGGER.
+        $sets = [Collections.Generic.List[object]]::new()
+        foreach ($batch in $fileBatches) {
+            if ($batch.Group -eq 'set') { $sets.Add($batch); continue }
+            $group = $batch.Group
+            if (!$stage.ContainsKey($group)) {
+                $n = ConvertTo-MssqlInstallStep -Path $rel -Phase $group -Schema $schema
+                $n.SourceRank = $entry.Rank
+                $stage[$group] = $n
+                $nodes.Add($n)
+            }
+            $step = $stage[$group]
+            foreach ($setting in $sets) { $step.Batches.Add($setting) }
+            $sets.Clear()
+            $step.Batches.Add($batch)
+        }
+        foreach ($setting in $sets) { $main.Batches.Add($setting) }
     }
-    if (!$nodes.Count) { throw 'No SQL object files were found.' }
+    if (!$nodes.Count) { throw 'No SQL objects were supplied.' }
     $filegroupWarnings = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $declaredNames = [Collections.Generic.List[object]]::new()
-    # Build the dependency graph after collecting all objects.
+    # On a live export, SMO supplies order. Use the syntax tree for diagnostics and text preservation.
     foreach ($n in $nodes) {
-        if ($n.Schema -and $n.Schema -notin $defaultSchemas) {
-            $dep = "schema:$($n.Schema)"
-            if ($map.ContainsKey($dep)) { $n.Deps.Add($map[$dep][0].Id) | Out-Null }
-            else { $n.Issues.Add("Missing schema declaration: $($n.Schema).") | Out-Null }
-        }
         # Read references from the SQL syntax tree, not similar words in comments.
         $visitor = [MssqlInstallAstVisitor]::new()
         foreach ($batch in $n.Batches) {
@@ -829,50 +685,22 @@ function Write-MssqlInstall {
             foreach ($warning in (Get-MssqlPartitionFilegroupWarning $batch.Ast.Statements)) {
                 if ($filegroupWarnings.Add($warning)) { $n.Issues.Add($warning) | Out-Null }
             }
-            foreach ($stmt in $batch.Ast.Statements) {
-                $options = @()
-                $catalog = $null
-                if ($stmt -is [Microsoft.SqlServer.TransactSql.ScriptDom.CreateFullTextIndexStatement]) {
-                    $catalog = $stmt.CatalogAndFileGroup.CatalogName
-                    $options = $stmt.Options
-                } elseif ($stmt -is [Microsoft.SqlServer.TransactSql.ScriptDom.AlterFullTextIndexStatement]) {
-                    if ($stmt.Action -is [Microsoft.SqlServer.TransactSql.ScriptDom.SetStopListAlterFullTextIndexAction]) { $options = @($stmt.Action.StopListOption) }
-                    if ($stmt.Action -is [Microsoft.SqlServer.TransactSql.ScriptDom.SetSearchPropertyListAlterFullTextIndexAction]) { $options = @($stmt.Action.SearchPropertyListOption) }
-                } else { continue }
-                $prerequisites = @(if ($catalog) { "$($catalog.Value).FullTextCatalog" }
-                    foreach ($option in $options) {
-                        if ($option.PSObject.Properties['StopListName'] -and $option.StopListName) {
-                            $stopList = $option.StopListName
-                            if ($stopList.Value -ine 'SYSTEM' -or $stopList.QuoteType -ne 'NotQuoted') { "$($stopList.Value).FullTextStopList" }
-                        }
-                        if ($option.PSObject.Properties['PropertyListName'] -and $option.PropertyListName) { "$($option.PropertyListName.Value).SearchPropertyList" }
-                    })
-                foreach ($prerequisite in $prerequisites) {
-                    $dependency = 'fulltext:' + (ConvertTo-MssqlFileLabel $prerequisite)
-                    if ($map.ContainsKey($dependency)) { $n.Deps.Add($map[$dependency][0].Id) | Out-Null }
-                    else { $n.Issues.Add("Missing full-text prerequisite: $prerequisite.") | Out-Null }
-                }
-            }
         }
         if ($DiagnosticContext) {
             foreach ($warning in (Get-MssqlJoinTypeWarning -Joins $visitor.Joins -ColumnTypes $DiagnosticContext.ColumnTypes -SourceDatabase $SourceDatabase)) { $n.Issues.Add($warning) | Out-Null }
         }
         foreach ($remote in $visitor.Remote) { $n.Issues.Add("External prerequisite: $remote.") | Out-Null }
         $refs = [Collections.Generic.List[object]]::new()
-        $required = [Collections.Generic.HashSet[object]]::new()
-        foreach ($ref in $visitor.RequiredNames) { $required.Add($ref) | Out-Null }
         foreach ($ref in $visitor.Names) {
-            if ($metadataCalls.ContainsKey($ref)) { continue }
             $tokens = @($ref.Identifiers | ForEach-Object Value)
-            if ($tokens.Count) { $refs.Add([pscustomobject]@{Id = $tokens; Required = $required.Contains($ref) }) }
+            if ($tokens.Count) { $refs.Add($tokens) }
         }
         # Add qualified function dependencies by full name.
         for ($j = 0; $j -lt $visitor.FunctionTargets.Count; $j++) {
             $parts = @($visitor.FunctionTargets[$j].Identifiers | ForEach-Object Value) + @($visitor.Functions[$j])
-            $refs.Add([pscustomobject]@{Id = $parts; Required = $true })
+            $refs.Add($parts)
         }
-        foreach ($ref in $refs) {
-            $parts = $ref.Id
+        foreach ($parts in $refs) {
             $leaf = $parts[-1]
             # Exclude pseudo tables, temporary objects and external references from the local graph.
             if (($parts.Count -eq 1 -and $leaf -in @('inserted', 'deleted')) -or $leaf.StartsWith('#') -or $leaf.StartsWith('@')) { continue }
@@ -881,25 +709,6 @@ function Write-MssqlInstall {
                 continue
             }
             if ($parts.Count -eq 3) { $usesOwnName = $true }
-            if ($parts.Count -ge 2 -and $parts[-2] -in @('sys', 'INFORMATION_SCHEMA')) { continue }
-            if ($parts.Count -eq 1 -and ($visitor.Ctes -contains $leaf -or $leaf -in @('sp_executesql', 'sp_addextendedproperty', 'sp_getapplock', 'sp_releaseapplock', 'sp_xml_preparedocument', 'sp_xml_removedocument'))) { continue }
-            # Resolve an unqualified name in its object schema, then dbo.
-            # CREATE SCHEMA names and schema-qualified object names are separate graph keys.
-            $fileLeaf = ConvertTo-MssqlFileLabel $leaf
-            $target = if ($parts.Count -ge 2 -and $parts[-2]) { (ConvertTo-MssqlFileLabel $parts[-2]) + '.' + $fileLeaf }elseif ($n.Schema -and $map.ContainsKey("$($n.Schema).$fileLeaf")) { "$($n.Schema).$fileLeaf" }else { "dbo.$fileLeaf" }
-            if (!$map.ContainsKey($target) -and $parts.Count -eq 1 -and $map.ContainsKey($fileLeaf)) { $target = $fileLeaf }
-            $candidates = @(if ($map.ContainsKey($target)) { $map[$target] })
-            # A single spelling keeps the usual case-insensitive lookup.
-            if ($candidates.Count -gt 1 -and @($candidates | Where-Object { $_.Key -cne $candidates[0].Key }).Count) {
-                $candidates = @($candidates | Where-Object Key -CEQ $target)
-            }
-            if ($candidates.Count) {
-                foreach ($d in $candidates) {
-                    if ($d.Key -cne $n.Key -and $d.Id -cne $n.Id) { $n.Deps.Add($d.Id) | Out-Null }
-                }
-            } elseif ($ref.Required -and !($parts.Count -eq 1 -and $visitor.Aliases -contains $leaf)) {
-                $n.Issues.Add("Unresolved local reference: $target.") | Out-Null
-            }
         }
         # Shorten only static references to the source database, never literals.
         foreach ($batch in $n.Batches) {
@@ -907,98 +716,86 @@ function Write-MssqlInstall {
             if ($text -cne $batch.Text) {
                 if ($n.Phase -eq 'main') { $n.Unchanged = $false }
             }
-            if (!$batch.HasGo) { $text = $text.TrimEnd() + [Environment]::NewLine + 'GO' + [Environment]::NewLine }
-            elseif (!$text.EndsWith("`n") -and !$text.EndsWith("`r")) { $text += [Environment]::NewLine }
+            if (!$batch.HasGo) { $text = $text.TrimEnd() + "`nGO`n" }
+            elseif (!$text.EndsWith("`n") -and !$text.EndsWith("`r")) { $text += "`n" }
             $n.Sql.Add($text)
         }
     }
     foreach ($warning in (Get-MssqlCaseDistinctNameWarning $declaredNames)) {
         $warning.Step.Issues.Add($warning.Text) | Out-Null
     }
-    # Known dependencies determine order; warnings keep SQL in the plan.
-    $pending = [Collections.Generic.List[object]]::new()
-    $byId = @{}
-    foreach ($n in $nodes) { $pending.Add($n); $byId[$n.Id] = $n }
-    $done = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    $ordered = [Collections.Generic.List[object]]::new()
-    while ($pending.Count) {
-        $ready = $pending | Where-Object { $_.Deps.IsSubsetOf($done) } | Sort-Object Rank, Id | Select-Object -First 1
-        if (!$ready) {
-            # Follow pending dependencies until a cycle repeats to select a cycle member.
-            $ready = $pending | Sort-Object Rank, Id | Select-Object -First 1
-            $visited = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-            while ($visited.Add($ready.Id)) {
-                $next = $ready.Deps | Where-Object { !$done.Contains($_) } | Sort-Object | Select-Object -First 1
-                $ready = $byId[$next]
-            }
-            $waiting = @($ready.Deps | Where-Object { !$done.Contains($_) } | Sort-Object)
-            $null = $ready.Issues.Add("Dependency cycle. This step precedes: $($waiting -join ', ').")
-        }
-        $ordered.Add($ready)
-        $null = $done.Add($ready.Id)
-        $null = $pending.Remove($ready)
+    if ($DatabasePermissions.Count) {
+        $permissionStep = ConvertTo-MssqlInstallStep -Path 'security/Database.sql' -Phase 'main'
+        $permissionStep.SourceRank = [int]::MaxValue
+        foreach ($permission in $DatabasePermissions) { $permissionStep.Sql.Add("$permission`nGO`n") }
+        $nodes.Add($permissionStep)
     }
+    $hasFullTextIndex = @($nodes | Where-Object Phase -EQ 'fulltext').Count -gt 0
+    $phaseOrder = @{ main = 0; fulltext = 0; keys = 1; triggers = 2; properties = 3; security = 4 }
+    $ordered = @($nodes | Sort-Object DdlTrigger, { $phaseOrder[$_.Phase] }, SourceRank, @{Expression = { $_.Phase -eq 'fulltext' } })
     $warnings = @($ordered | Where-Object { $_.Issues.Count } | Sort-Object Path, Phase)
-    # Place both files beside the export unless another output path is supplied.
-    $outRoot = if ($OutputPath) { (Get-Item -LiteralPath $OutputPath -Force -ErrorAction Stop).FullName }else { $root }
-    $install = Join-Path $outRoot 'Install.sql'
-    $report = Join-Path $outRoot 'Install.warnings.txt'
-    if (!$PlanOnly) {
-        $nl = [Environment]::NewLine
-        $out = [Collections.Generic.List[string]]::new()
-        # Require an owned, empty, non-system target database.
-        $out.Add(':ON ERROR EXIT')
-        $out.Add("-- Schema only. Included steps: $($ordered.Count). Steps with warnings: $($warnings.Count); see Install.warnings.txt.")
-        foreach ($line in (Get-MssqlInstallPreamble $hasMemoryOptimizedDdl)) { $out.Add($line) }
-        # Separate late batches without duplicating definitions.
-        $writes = [ordered]@{}
-        foreach ($file in ($nodes | Group-Object Path)) {
-            $main = @($file.Group | Where-Object Phase -EQ 'main')[0]
-            $late = @($file.Group | Where-Object Phase -NE 'main')
-            foreach ($n in $file.Group) {
-                if ($n.IncludePath) { continue }
-                $path = if ($n.Phase -eq 'main') { $n.Path }else { Join-Path $phaseDirectories[$n.Phase] $n.Path }
-                $abs = Join-Path $root $path
-                $original = if ([IO.File]::Exists($abs)) { [IO.File]::ReadAllText($abs, $enc) }else { '' }
-                $body = ($n.Sql -join '').TrimStart([char[]]"`r`n")
-                if ($n.Phase -eq 'main' -and !$late.Count -and $n.Unchanged -and $original) { $body = $original }
-                if ($body -cne $original) {
-                    if (!$PrepareFiles) { throw "Run with -PrepareFiles on a writable copy to split or normalize: $path" }
-                    $writes[$abs] = $body
-                }
-                $n.IncludePath = $abs
-            }
+    $install = Join-Path $root 'Install.sql'
+    $report = Join-Path $root $ReportName
+    $out = [Collections.Generic.List[string]]::new()
+    # Require an owned, empty, non-system target database.
+    $out.Add(':ON ERROR EXIT')
+    $out.Add("-- Schema only. Included steps: $($ordered.Count). Steps with warnings: $($warnings.Count); see $ReportName.")
+    foreach ($line in (Get-MssqlInstallPreamble $hasMemoryOptimizedDdl $hasFullTextIndex)) { $out.Add($line) }
+    # Separate late batches without duplicating definitions.
+    $writes = [ordered]@{}
+    foreach ($file in ($nodes | Group-Object Path)) {
+        $late = @($file.Group | Where-Object Phase -NE 'main')
+        foreach ($n in $file.Group) {
+            $path = if ($n.Phase -eq 'main') { $n.Path }else { [IO.Path]::ChangeExtension($n.Path, "$($n.Phase).sql") }
+            $abs = Join-Path $root $path
+            $original = $n.Original
+            $body = ($n.Sql -join '').TrimStart([char[]]"`r`n")
+            if ($n.Phase -eq 'main' -and !$late.Count -and $n.Unchanged -and $original) { $body = $original }
+            $writes[$abs] = $body
+            $n.IncludePath = $abs
         }
-        # Run SQLCMD from the Install.sql directory; includes use relative forward-slash paths.
-        $afterCommit = [Collections.Generic.List[string]]::new()
-        foreach ($n in $ordered) {
-            if (!$n.IncludePath) { throw "Missing include path: $($n.Id)" }
-            $path = [IO.Path]::GetRelativePath($outRoot, $n.IncludePath).Replace('\', '/')
-            $includes = if ($n.Phase -eq 'fulltext' -or ($n.Path -split '[/\\]', 2)[0] -eq 'fulltext') { , $afterCommit }else { , $out }
-            $includes.Add(':r "' + $path + '"')
-            $includes.Add('GO')
-        }
-        if (!$hasMemoryOptimizedDdl) {
-            $out.Add('COMMIT TRANSACTION;')
-            $out.Add('GO')
-        }
-        $out.AddRange($afterCommit)
-        $lines = [Collections.Generic.List[string]]::new()
-        # The report explains static analysis limits; it does not verify deployment.
-        $lines.Add("Source DB: $SourceDatabase. Included steps: $($ordered.Count). Steps with warnings: $($warnings.Count).")
-        $lines.Add('Warnings are advisory. SQL Server determines the result of installation. External dependencies must be available. Literal and dynamic references are kept as written.')
-        if ($DiagnosticContext) {
-            if ($DiagnosticContext.Notice) { $lines.Add($DiagnosticContext.Notice) }
-            $databaseWarning = Get-MssqlLegacyCollationWarning $DiagnosticContext.Collation
-            if ($databaseWarning) { $lines.Add("Source database: $databaseWarning") }
-        }
-        foreach ($n in $warnings) { foreach ($problem in ($n.Issues | Sort-Object)) { $lines.Add("$($n.Id): $problem") } }
-        # Publish deferred batches before their main file and Install.sql last.
-        $phasePrefix = Join-Path $root $(if ($legacyLayout) { '_late\' }else { 'ref_' })
-        $publishOrder = @($writes.Keys | Sort-Object { if ($_.StartsWith($phasePrefix, [StringComparison]::OrdinalIgnoreCase)) { 0 }else { 1 } })
-        $writes[$report] = ($lines -join $nl) + $nl
-        $writes[$install] = ($out -join $nl) + $nl
-        Publish-MssqlInstallPackage -Paths ($publishOrder + @($report, $install)) -Writes $writes -Encoding $enc
     }
-    [pscustomobject]@{InstallPath = $install; WarningsReport = $report; Planned = $ordered.Count; WarningCount = $warnings.Count; Ordered = @($ordered.Id); Warnings = @($warnings | Select-Object Id, Issues); PortableSelfReferences = $usesOwnName }
+    # Run SQLCMD from the Install.sql directory; includes use relative forward-slash paths.
+    foreach ($n in $ordered) {
+        $path = [IO.Path]::GetRelativePath($root, $n.IncludePath).Replace('\', '/')
+        $out.Add(':r "' + $path + '"')
+        $out.Add('GO')
+    }
+    if ($EnabledDdlTriggers.Count) {
+        $out.Add('ENABLE TRIGGER ' + ($EnabledDdlTriggers -join ', ') + ' ON DATABASE;')
+        $out.Add('GO')
+    }
+    if (!$hasMemoryOptimizedDdl -and !$hasFullTextIndex) {
+        $out.Add('COMMIT TRANSACTION;')
+        $out.Add('GO')
+    }
+    $lines = [Collections.Generic.List[string]]::new()
+    # The report explains static analysis limits; it does not verify deployment.
+    $lines.Add("Source DB: $SourceDatabase. Included steps: $($ordered.Count). Steps with warnings: $($warnings.Count).")
+    $lines.Add('Warnings are advisory. SQL Server determines the result of installation. External dependencies must be available. Literal and dynamic references are kept as written.')
+    if ($QualifiedReferences.Count) {
+        $lines.Add('Database-qualified references from the source catalog. Static self-references are shortened in the generated SQL.')
+        $lines.AddRange($QualifiedReferences)
+    }
+    if ($DiagnosticContext) {
+        if ($DiagnosticContext.Notice) { $lines.Add($DiagnosticContext.Notice) }
+        $databaseWarning = Get-MssqlLegacyCollationWarning $DiagnosticContext.Collation
+        if ($databaseWarning) { $lines.Add("Source database: $databaseWarning") }
+    }
+    foreach ($n in $warnings) { foreach ($problem in ($n.Issues | Sort-Object)) { $lines.Add("$($n.Id): $problem") } }
+    # Publish deferred batches before their main file and Install.sql last.
+    $publishOrder = @($nodes | Sort-Object -Stable { $_.Phase -eq 'main' } | ForEach-Object IncludePath)
+    $reportNewLine = [Environment]::NewLine
+    $writes[$report] = ($lines -join $reportNewLine) + $reportNewLine
+    $writes[$install] = ($out -join "`n") + "`n"
+    foreach ($path in $publishOrder + @($report, $install)) {
+        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+        $stream = [IO.File]::Open($path, [IO.FileMode]::CreateNew)
+        try { $stream.Write($enc.GetBytes($writes[$path])) } finally { $stream.Dispose() }
+    }
+    [pscustomobject]@{
+        InstallPath = $install; WarningsReport = $report; Planned = $ordered.Count; WarningCount = $warnings.Count
+        Ordered = @($ordered.Id); Warnings = @($warnings | Select-Object Id, Issues); PortableSelfReferences = $usesOwnName
+        BatchCount = ($ordered | Measure-Object -Property { $_.Sql.Count } -Sum).Sum
+    }
 }

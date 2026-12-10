@@ -1,0 +1,3 @@
+/tests/Fixture.sql text eol=lf
+/tests/ProvisionFixture.sql text eol=lf
+/tests/ExpectedExport/**/*.sql -text

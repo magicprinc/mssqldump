@@ -60,6 +60,13 @@ CREATE TABLE lab.ParcelRoute (
 GO
 CREATE TABLE lab.ParcelPoint (ParcelId int NOT NULL) AS NODE;
 GO
+-- Keep the implicit graph index while making its exported name repeatable.
+DECLARE @graphIndex nvarchar(400);
+SELECT @graphIndex = N'lab.ParcelPoint.' + QUOTENAME(name)
+FROM sys.indexes WHERE object_id = OBJECT_ID(N'lab.ParcelPoint') AND index_id > 0 AND is_unique = 1;
+IF @@ROWCOUNT <> 1 THROW 51002, 'Expected one implicit graph index.', 1;
+EXEC sys.sp_rename @objname = @graphIndex, @newname = N'UX_ParcelPoint_GraphId', @objtype = N'INDEX';
+GO
 CREATE TABLE lab.ParcelMetric (
 	MetricId int NOT NULL CONSTRAINT PK_ParcelMetric PRIMARY KEY,
 	ParcelId int NOT NULL,
@@ -199,5 +206,56 @@ GO
 INSERT lab.Parent(Name) VALUES (N'alpha'), (N'beta');
 INSERT lab.Child(ParentId, Label) VALUES (1, N'first');
 GO
-CREATE TRIGGER ParcelDdlMarker ON DATABASE FOR CREATE_TABLE AS RETURN;
+CREATE TABLE lab.DdlOrderLog (StepNo int IDENTITY CONSTRAINT PK_DdlOrderLog PRIMARY KEY, StepName varchar(5) NOT NULL);
+GO
+CREATE TRIGGER ParcelDdlMarker ON DATABASE FOR CREATE_TABLE, ALTER_TABLE, CREATE_TRIGGER, ALTER_TRIGGER AS
+	INSERT lab.DdlOrderLog (StepName) VALUES ('first');
+GO
+CREATE TRIGGER ParcelDdlLast ON DATABASE FOR CREATE_TABLE, ALTER_TABLE, CREATE_TRIGGER, ALTER_TRIGGER AS
+	INSERT lab.DdlOrderLog (StepName) VALUES ('last');
+GO
+CREATE TRIGGER ParcelDdlDisabled ON DATABASE FOR CREATE_TABLE AS
+	INSERT lab.DdlOrderLog (StepName) VALUES ('off');
+GO
+DISABLE TRIGGER ParcelDdlDisabled ON DATABASE;
+EXEC sys.sp_settriggerorder @triggername=N'ParcelDdlMarker', @order=N'First', @stmttype=N'CREATE_TABLE', @namespace=N'DATABASE';
+EXEC sys.sp_settriggerorder @triggername=N'ParcelDdlMarker', @order=N'First', @stmttype=N'ALTER_TABLE', @namespace=N'DATABASE';
+EXEC sys.sp_settriggerorder @triggername=N'ParcelDdlLast', @order=N'Last', @stmttype=N'CREATE_TABLE', @namespace=N'DATABASE';
+EXEC sys.sp_settriggerorder @triggername=N'ParcelDdlLast', @order=N'Last', @stmttype=N'ALTER_TABLE', @namespace=N'DATABASE';
+GO
+CREATE TABLE lab.JoinLeft (
+	RefId int NOT NULL,
+	SafeId int NOT NULL,
+	Amount decimal(12,2),
+	LegacyLabel varchar(20) COLLATE SQL_Latin1_General_CP1_CI_AS
+);
+CREATE TABLE lab.JoinRight (
+	RefId bigint NOT NULL,
+	SafeId int NOT NULL,
+	Amount decimal(12,3)
+);
+GO
+CREATE VIEW lab.JoinTypeWarning AS
+SELECT a.RefId FROM [$(SourceDatabase)].lab.JoinLeft AS a JOIN [$(SourceDatabase)].lab.JoinRight AS b
+ON (a.RefId = b.RefId AND (NOT (a.Amount = b.Amount) OR a.SafeId = b.SafeId));
+GO
+CREATE VIEW lab.JoinQualifiedTypeWarning AS
+SELECT [$(SourceDatabase)].lab.JoinLeft.RefId FROM [$(SourceDatabase)].lab.JoinLeft JOIN [$(SourceDatabase)].lab.JoinRight
+ON [$(SourceDatabase)].lab.JoinLeft.RefId = [$(SourceDatabase)].lab.JoinRight.RefId;
+GO
+CREATE VIEW lab.JoinTypeControl AS
+SELECT a.RefId FROM lab.JoinLeft AS a JOIN lab.JoinRight AS b
+ON CAST(a.RefId AS bigint) = b.RefId AND a.SafeId = b.SafeId
+WHERE a.RefId = b.RefId AND EXISTS (
+	SELECT 1 FROM lab.JoinLeft AS a JOIN lab.JoinRight AS b ON a.SafeId = b.SafeId
+	WHERE a.RefId = b.RefId
+);
+GO
+CREATE VIEW lab.JoinAliasScopeControl AS
+SELECT a.RefId FROM lab.JoinLeft AS a JOIN lab.JoinLeft AS b ON a.RefId = b.RefId
+WHERE EXISTS (SELECT 1 FROM lab.JoinLeft AS a JOIN lab.JoinRight AS b ON a.SafeId = b.SafeId);
+GO
+-- Construct both newline sequences so the test is independent of checkout line endings.
+DECLARE @crlf nvarchar(2) = NCHAR(13) + NCHAR(10), @lf nchar(1) = NCHAR(10);
+EXEC(N'CREATE VIEW lab.LineEndingValues AS' + @crlf + N'SELECT N''A' + @crlf + N'B'' AS CrLfValue, N''A' + @lf + N'B'' AS LfValue;');
 GO

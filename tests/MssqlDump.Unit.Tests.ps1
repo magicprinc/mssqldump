@@ -17,15 +17,61 @@ BeforeAll {
         throw 'ScriptDom DLL is missing from SqlServer 22.4.5.1.'
     }
 
-    function Write-TestSqlFile([string]$Root, [string]$RelativePath, [string]$Sql) {
-        $path = Join-Path $Root $RelativePath
-        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
-        [IO.File]::WriteAllText($path, $Sql, [Text.UTF8Encoding]::new($false))
-        return $path
+    function Add-TestSourceObject($Objects, [string]$Root, [string]$RelativePath, [string]$Sql) {
+        $folder, $leaf = $RelativePath -split '/', 2
+        $key = $leaf -replace '\.[^.]+\.sql$', '' -replace '\.sql$', ''
+        $schema = if ($key.Contains('.')) { ($key -split '\.', 2)[0] }
+        $Objects.Add([pscustomobject]@{
+                Path = $RelativePath; Folder = $folder; Schema = $schema; Key = $key
+                Sql = $Sql; Urn = $null; Rank = $Objects.Count
+            })
+        Join-Path $Root $RelativePath
+    }
+
+    function Write-TestInstall($Objects, [string]$Root, [string]$SourceDatabase, $DiagnosticContext) {
+        $null = [IO.Directory]::CreateDirectory($Root)
+        Write-MssqlInstall -DumpPath $Root -SourceDatabase $SourceDatabase -ScriptDomPath $scriptDomPath `
+            -DiagnosticContext $DiagnosticContext -SourceObjects $Objects.ToArray()
     }
 }
 
-Describe 'MSSQL dump offline contracts' {
+Describe 'Role permission scripting' {
+    BeforeAll {
+        Initialize-MssqlInstallParser $scriptDomPath
+        $roleNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $null = $roleNames.Add('FixtureReader')
+        $permissionSource = [pscustomobject]@{}
+        Add-Member -InputObject $permissionSource -MemberType ScriptMethod -Name EnumDatabasePermissions -Value {
+            [pscustomobject]@{ Grantee = 'FixtureReader'; Grantor = 'FixtureDelegator'; PermissionState = 'GrantWithGrant'; PermissionType = 'EXECUTE' }
+            [pscustomobject]@{ Grantee = 'FixtureReader'; Grantor = 'FixtureDelegator'; PermissionState = 'Deny'; PermissionType = 'CREATE TABLE' }
+        }
+    }
+
+    It 'issues retained database grants and denies as dbo in Roles' {
+        $roleParser = [Microsoft.SqlServer.TransactSql.ScriptDom.TSql160Parser]::new($true)
+        $sql = @(Get-MssqlDatabasePermissionScript -Database $permissionSource -Parser $roleParser -Principals $roleNames -RoleProjection $true)
+        ($sql -join "`n") | Should -BeExactly "DENY CREATE TABLE TO FixtureReader AS dbo;`nGRANT EXECUTE TO FixtureReader WITH GRANT OPTION AS dbo;"
+    }
+
+    It 'does not silently replace the original grantor in Full' {
+        $roleParser = [Microsoft.SqlServer.TransactSql.ScriptDom.TSql160Parser]::new($true)
+        { Get-MssqlDatabasePermissionScript -Database $permissionSource -Parser $roleParser -Principals $roleNames } |
+            Should -Throw '*Delegated database permissions*'
+    }
+
+    It 'changes only the grantor of a column exception in Roles' {
+        $roleParser = [Microsoft.SqlServer.TransactSql.ScriptDom.TSql160Parser]::new($true)
+        $sql = 'REVOKE SELECT ON [dbo].[PermissionsProbe] ([Label]) FROM [FixtureReader] AS [FixtureDelegator];'
+        ConvertTo-MssqlScopedPermission -Sql $sql -Parser $roleParser -Principals $roleNames |
+            Should -BeExactly 'REVOKE SELECT ON [dbo].[PermissionsProbe] ([Label]) FROM [FixtureReader] AS dbo;'
+    }
+}
+
+Describe 'Live install package' {
+    BeforeEach {
+        $script:fixtureObjects = [Collections.Generic.List[object]]::new()
+    }
+
     It 'refuses a populated destination and preserves its existing file' {
         $destination = Join-Path $TestDrive 'occupied'
         $null = [IO.Directory]::CreateDirectory($destination)
@@ -40,21 +86,21 @@ Describe 'MSSQL dump offline contracts' {
 
     It 'replaces only static source database references and preserves literals, dynamic SQL, and external references' {
         $dump = Join-Path $TestDrive 'references'
-        $view = Write-TestSqlFile -Root $dump -RelativePath 'view/dbo.Lookup.sql' -Sql @'
+        $view = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'view/dbo.Lookup.sql' -Sql @'
 CREATE VIEW [dbo].[Lookup] AS
 SELECT a.[Id], 'SourceSample.dbo.Items' AS [LiteralName]
 FROM [SourceSample].[dbo].[Items] AS a
 JOIN [OtherDb].[dbo].[Items] AS b ON b.[Id] = a.[Id];
 '@
-        $procedure = Write-TestSqlFile -Root $dump -RelativePath 'sp/dbo.DynamicLookup.sql' -Sql @'
+        $procedure = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'sp/dbo.DynamicLookup.sql' -Sql @'
 CREATE PROCEDURE [dbo].[DynamicLookup] AS
 BEGIN
     EXEC (N'SELECT * FROM SourceSample.dbo.Items');
 END;
 '@
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.Items.sql' -Sql 'CREATE TABLE [dbo].[Items] ([Id] int NOT NULL);'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.Items.sql' -Sql 'CREATE TABLE [dbo].[Items] ([Id] int NOT NULL);'
 
-        $result = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'SourceSample' -ScriptDomPath $scriptDomPath -PrepareFiles
+        $result = Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'SourceSample'
         $rewritten = [IO.File]::ReadAllText($view)
         $rewritten | Should -Match 'FROM\s+\[dbo\]\.\[Items\]'
         $rewritten | Should -Match '\[OtherDb\]\.\[dbo\]\.\[Items\]'
@@ -63,13 +109,25 @@ END;
         $result.PortableSelfReferences | Should -BeTrue
     }
 
+    It 'uses LF for generated SQL lines and preserves a multiline value in a rewritten view' {
+        $dump = Join-Path $TestDrive 'sql-line-endings'
+        $sql = "CREATE VIEW [dbo].[Lookup] AS`r`nSELECT N'A`r`nB' AS [Value] FROM [Fixture].[dbo].[Items];"
+        $view = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'view/dbo.Lookup.sql' -Sql $sql
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.Items.sql' -Sql 'CREATE TABLE [dbo].[Items] (Id int NOT NULL);'
+
+        $result = Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'Fixture'
+
+        [IO.File]::ReadAllText($view) | Should -BeExactly ($sql.Replace('[Fixture].', '') + "`nGO`n")
+        [IO.File]::ReadAllText($result.InstallPath).Contains("`r") | Should -BeFalse
+    }
+
     It 'reports a named partition filegroup once and leaves the scheme intact' {
         $dump = Join-Path $TestDrive 'partition-filegroups'
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'partition/FixtureRange.PartitionFunction.sql' -Sql 'CREATE PARTITION FUNCTION FixtureRange(int) AS RANGE RIGHT FOR VALUES (10, 20);'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'partition/FixtureRange.PartitionFunction.sql' -Sql 'CREATE PARTITION FUNCTION FixtureRange(int) AS RANGE RIGHT FOR VALUES (10, 20);'
         $sql = 'CREATE PARTITION SCHEME FixtureLayout AS PARTITION FixtureRange TO ([PRIMARY], [FixtureArchive], [FixtureArchive]);'
-        $scheme = Write-TestSqlFile -Root $dump -RelativePath 'partition/FixtureLayout.PartitionScheme.sql' -Sql $sql
+        $scheme = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'partition/FixtureLayout.PartitionScheme.sql' -Sql $sql
 
-        $result = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
+        $result = Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'Fixture'
 
         @(Select-String -LiteralPath $result.WarningsReport -SimpleMatch 'Required filegroup: FixtureArchive.').Count | Should -Be 1
         (Select-String -LiteralPath $result.WarningsReport -SimpleMatch 'Required filegroup: PRIMARY.' -Quiet) | Should -BeFalse
@@ -78,7 +136,7 @@ END;
 
     It 'reports actual legacy COLLATE clauses and ignores modern collations and SQL text' {
         $dump = Join-Path $TestDrive 'legacy-collations'
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.Collations.Table.sql' -Sql @"
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.Collations.Table.sql' -Sql @"
 CREATE TABLE dbo.Collations (
     OldCase varchar(20) COLLATE Cyrillic_General_CS_AS,
     OldSql varchar(20) COLLATE SQL_Latin1_General_CP1_CI_AS,
@@ -88,7 +146,7 @@ CREATE TABLE dbo.Collations (
 -- COLLATE SQL_Latin1_General_CP437_CI_AS
 GO
 "@
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'view/dbo.CollationExpression.View.sql' -Sql @"
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'view/dbo.CollationExpression.View.sql' -Sql @"
 CREATE VIEW dbo.CollationExpression AS
 SELECT OldCase COLLATE Cyrillic_General_CI_AS AS DisplayName,
        N'COLLATE SQL_Latin1_General_CP437_CI_AS' AS SqlText
@@ -96,7 +154,7 @@ FROM dbo.Collations;
 GO
 "@
 
-        $plan = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PlanOnly
+        $plan = Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'Fixture'
 
         $legacy = @($plan.Warnings.Issues | Where-Object { $_ -like 'Legacy collation:*' })
         $legacy.Count | Should -Be 3
@@ -104,26 +162,26 @@ GO
         ($legacy -join ' ') | Should -Match 'Cyrillic_General_100_CI_AS_SC'
         ($legacy -join ' ') | Should -Match 'Latin1_General_100_CI_AS_SC'
         ($legacy -join ' ') | Should -Not -Match 'CP437|DATABASE_DEFAULT'
-        Test-Path -LiteralPath $plan.InstallPath | Should -BeFalse
+        Test-Path -LiteralPath $plan.InstallPath | Should -BeTrue
     }
 
-    It 'plans foreign keys after both tables and keeps full-text work after commit' {
+    It 'plans foreign keys after both tables and keeps Full-Text out of an explicit transaction' {
         $dump = Join-Path $TestDrive 'ordering'
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.Child.sql' -Sql @'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.Child.sql' -Sql @'
 CREATE TABLE [dbo].[Child] ([Id] int NOT NULL, [LinkId] int NULL, CONSTRAINT [PK_Child] PRIMARY KEY ([Id]));
 GO
 ALTER TABLE [dbo].[Child] ADD CONSTRAINT [FK_Child_Link] FOREIGN KEY ([LinkId]) REFERENCES [dbo].[Link] ([Id]);
 '@
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.Parent.sql' -Sql 'CREATE TABLE [dbo].[Parent] ([Id] int NOT NULL, CONSTRAINT [PK_Parent] PRIMARY KEY ([Id]));'
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.Link.sql' -Sql @'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.Parent.sql' -Sql 'CREATE TABLE [dbo].[Parent] ([Id] int NOT NULL, CONSTRAINT [PK_Parent] PRIMARY KEY ([Id]));'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.Link.sql' -Sql @'
 CREATE TABLE [dbo].[Link] ([Id] int NOT NULL, [ChildId] int NULL);
 GO
 ALTER TABLE [dbo].[Link] ADD CONSTRAINT [FK_Link_Child] FOREIGN KEY ([ChildId]) REFERENCES [dbo].[Child] ([Id]);
 '@
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'fulltext/Catalog.sql' -Sql 'CREATE FULLTEXT CATALOG [Catalog];'
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'fulltext/ChildIndex.sql' -Sql 'CREATE FULLTEXT INDEX ON [dbo].[Child] ([Id] LANGUAGE 1033) KEY INDEX [PK_Child] ON [Catalog];'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'fulltext/Catalog.sql' -Sql 'CREATE FULLTEXT CATALOG [Catalog];'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'fulltext/ChildIndex.sql' -Sql 'CREATE FULLTEXT INDEX ON [dbo].[Child] ([Id] LANGUAGE 1033) KEY INDEX [PK_Child] ON [Catalog];'
 
-        $result = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'SourceSample' -ScriptDomPath $scriptDomPath -PrepareFiles
+        $result = Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'SourceSample'
         $order = @($result.Ordered)
         $child = @($order | Where-Object { $_ -match 'dbo\.Child\.sql#main$' })[0]
         $link = @($order | Where-Object { $_ -match 'dbo\.Link\.sql#main$' })[0]
@@ -136,127 +194,77 @@ ALTER TABLE [dbo].[Link] ADD CONSTRAINT [FK_Link_Child] FOREIGN KEY ([ChildId]) 
         [array]::IndexOf($order, $linkKey) | Should -BeGreaterThan ([array]::IndexOf($order, $child))
         [array]::IndexOf($order, $childKey) | Should -BeGreaterThan ([array]::IndexOf($order, $link))
         $install = [IO.File]::ReadAllText($result.InstallPath)
-        $install.IndexOf('COMMIT TRANSACTION;') | Should -BeGreaterThan -1
-        $install.IndexOf('fulltext/Catalog.sql') | Should -BeGreaterThan $install.IndexOf('COMMIT TRANSACTION;')
-        $install.IndexOf('fulltext/ChildIndex.sql') | Should -BeGreaterThan $install.IndexOf('fulltext/Catalog.sql')
+        $install | Should -Not -Match '(?:BEGIN|COMMIT) TRANSACTION;'
+        $install.IndexOf('fulltext/ChildIndex.fulltext.sql') | Should -BeGreaterThan $install.IndexOf('fulltext/Catalog.sql')
     }
 
-    It 'reports parser errors in a plan without modifying any SQL or creating installer files' {
+    It 'reports parser errors and includes the original SQL unchanged' {
         $dump = Join-Path $TestDrive 'invalid-definition'
         $invalid = 'CREATE TABLE [dbo].[Broken] ([Id] int;'
-        $file = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.Broken.sql' -Sql $invalid
+        $file = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.Broken.sql' -Sql $invalid
 
-        $plan = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'SourceSample' -ScriptDomPath $scriptDomPath -PlanOnly
+        $plan = Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'SourceSample'
         $plan.WarningCount | Should -BeGreaterThan 0
         (@($plan.Warnings | ForEach-Object { $_.Issues }) -join ' ') | Should -Match 'ScriptDom error'
         [IO.File]::ReadAllText($file) | Should -BeExactly $invalid
+        [IO.File]::ReadAllText($plan.InstallPath) | Should -Match 'table/dbo\.Broken\.sql'
+    }
+
+    It 'keeps companion SQL beside its object and includes it in dependency order' {
+        $dump = Join-Path $TestDrive 'adjacent-companions'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.Parent.Table.sql' -Sql 'CREATE TABLE dbo.Parent (Id int PRIMARY KEY);'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.Child.Table.sql' -Sql @'
+CREATE TABLE dbo.Child (ParentId int);
+GO
+ALTER TABLE dbo.Child ADD CONSTRAINT FK_Child FOREIGN KEY (ParentId) REFERENCES dbo.Parent (Id);
+GO
+'@
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'view/dbo.Lookup.View.sql' -Sql @'
+CREATE VIEW dbo.Lookup AS SELECT ParentId FROM dbo.Child;
+GO
+EXEC sys.sp_addextendedproperty @name=N'Description', @value=N'Lookup view';
+GO
+'@
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'sp/dbo.ReadLookup.StoredProcedure.sql' -Sql @'
+CREATE PROCEDURE dbo.ReadLookup AS SELECT ParentId FROM dbo.Lookup;
+GO
+GRANT EXECUTE ON dbo.ReadLookup TO public;
+GO
+'@
+        $result = Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'Fixture'
+        $includes = @(Get-Content -LiteralPath $result.InstallPath | Where-Object { $_ -like ':r *' })
+        $expected = @(
+            ':r "table/dbo.Parent.Table.sql"'
+            ':r "table/dbo.Child.Table.sql"'
+            ':r "view/dbo.Lookup.View.sql"'
+            ':r "sp/dbo.ReadLookup.StoredProcedure.sql"'
+            ':r "table/dbo.Child.Table.keys.sql"'
+            ':r "view/dbo.Lookup.View.properties.sql"'
+            ':r "sp/dbo.ReadLookup.StoredProcedure.security.sql"'
+        )
+        ($includes -join "`n") | Should -BeExactly ($expected -join "`n")
+        [IO.File]::ReadAllText((Join-Path $dump 'table/dbo.Child.Table.keys.sql')) | Should -Match 'FOREIGN KEY'
+        [IO.File]::ReadAllText((Join-Path $dump 'view/dbo.Lookup.View.properties.sql')) | Should -Match 'sp_addextendedproperty'
+        [IO.File]::ReadAllText((Join-Path $dump 'sp/dbo.ReadLookup.StoredProcedure.security.sql')) | Should -Match 'GRANT EXECUTE'
+    }
+
+    It 'never overwrites an existing output file or publishes a manifest after a write failure' {
+        $dump = Join-Path $TestDrive 'publish-conflict'
+        $target = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.Items.Table.sql' -Sql 'CREATE TABLE dbo.Items (Id int);'
+        $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $target))
+        [IO.File]::WriteAllText($target, 'existing content')
+
+        { Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'Fixture' } | Should -Throw
+        [IO.File]::ReadAllText($target) | Should -BeExactly 'existing content'
         Test-Path -LiteralPath (Join-Path $dump 'Install.sql') | Should -BeFalse
-        Test-Path -LiteralPath (Join-Path $dump 'Install.warnings.txt') | Should -BeFalse
-    }
-
-    It 'preserves an earlier runnable package when Install.sql cannot be published (<FailureMode>)' -TestCases @(
-        @{ FailureMode = 'blocked-output-path' }
-        if ($IsWindows) { @{ FailureMode = 'locked-manifest' } }
-    ) {
-        param($FailureMode)
-
-        $dump = Join-Path $TestDrive "existing-$FailureMode"
-        $child = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.Child.Table.sql' -Sql (
-            "CREATE TABLE [dbo].[Child] ([ParentId] int NULL);`nGO`n" +
-            "ALTER TABLE [dbo].[Child] ADD CONSTRAINT [FK_Child_Parent] FOREIGN KEY ([ParentId]) REFERENCES [dbo].[Parent] ([Id]);`nGO`n"
-        )
-        $parent = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.Parent.Table.sql' -Sql 'CREATE TABLE [dbo].[Parent] ([Id] int PRIMARY KEY);'
-        $manifest = Write-TestSqlFile -Root $dump -RelativePath 'Install.sql' -Sql (
-            ':r "table/dbo.Parent.Table.sql"' + "`nGO`n" + ':r "table/dbo.Child.Table.sql"' + "`nGO`n"
-        )
-        $report = Write-TestSqlFile -Root $dump -RelativePath 'Install.warnings.txt' -Sql 'Previous package report.'
-        $deferred = Join-Path $dump 'ref_keys/table/dbo.Child.Table.sql'
-        $oldPaths = @($child, $parent, $manifest, $report)
-        $before = @(Get-FileHash -LiteralPath $oldPaths | ForEach-Object Hash)
-
-        $output = @{}
-        $lock = $null
-        if ($FailureMode -eq 'locked-manifest') {
-            $lock = [IO.File]::Open($manifest, 'Open', 'Read', 'Read')
-        } else {
-            $output.OutputPath = Join-Path $TestDrive 'blocked-installer'
-            $null = [IO.Directory]::CreateDirectory((Join-Path $output.OutputPath 'Install.sql'))
-        }
-        $failure = $null
-        try {
-            $null = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles @output
-        } catch {
-            $failure = $_.Exception.GetBaseException()
-        } finally {
-            if ($lock) { $lock.Dispose() }
-        }
-
-        ($failure -is [IO.IOException] -or $failure -is [UnauthorizedAccessException]) | Should -BeTrue
-        $after = @(Get-FileHash -LiteralPath $oldPaths | ForEach-Object Hash)
-        ($after -join ',') | Should -BeExactly ($before -join ',')
-        Test-Path -LiteralPath $deferred | Should -BeFalse
-        if ($output.OutputPath) {
-            Test-Path -LiteralPath (Join-Path $output.OutputPath 'Install.warnings.txt') | Should -BeFalse
-        }
-
-        $result = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
-        [IO.File]::ReadAllText($result.InstallPath) | Should -Match 'ref_keys/table/dbo\.Child\.Table\.sql'
-        [IO.File]::ReadAllText($deferred) | Should -Match 'CONSTRAINT \[FK_Child_Parent\]'
-        $first = (Get-FileHash -LiteralPath $result.InstallPath).Hash
-        $result = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
-        (Get-FileHash -LiteralPath $result.InstallPath).Hash | Should -BeExactly $first
-    }
-
-    It 'orders views after explicitly qualified inserted and deleted objects' {
-        $dump = Join-Path $TestDrive 'qualified-pseudotable-names'
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'view/dbo.A.View.sql' -Sql 'CREATE VIEW dbo.A AS SELECT i.Id FROM dbo.inserted AS i JOIN dbo.deleted AS d ON i.Id = d.Id;'
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'view/dbo.inserted.View.sql' -Sql 'CREATE VIEW dbo.inserted AS SELECT 1 AS Id;'
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'view/dbo.deleted.View.sql' -Sql 'CREATE VIEW dbo.deleted AS SELECT 1 AS Id;'
-
-        $plan = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PlanOnly
-        $order = @($plan.Ordered -replace '\\', '/')
-        $viewIndex = [array]::IndexOf($order, 'view/dbo.A.View.sql#main')
-        foreach ($name in 'deleted', 'inserted') {
-            $index = [array]::IndexOf($order, "view/dbo.$name.View.sql#main")
-            $index | Should -BeGreaterThan -1
-            $viewIndex | Should -BeGreaterThan $index
-        }
-        $plan.WarningCount | Should -Be 0
-    }
-
-    It 'keeps unqualified trigger pseudo-tables out of the dependency graph' {
-        $dump = Join-Path $TestDrive 'trigger-pseudotables'
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.Items.Table.sql' -Sql (
-            "CREATE TABLE dbo.Items (Id int NOT NULL);`nGO`n" +
-            "CREATE TRIGGER dbo.TrItems ON dbo.Items AFTER UPDATE AS SELECT i.Id FROM inserted AS i JOIN deleted AS d ON i.Id = d.Id;`nGO`n"
-        )
-
-        $plan = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PlanOnly
-        ($plan.Ordered -join '/') | Should -Match 'dbo\.Items\.Table\.sql#main/.+dbo\.Items\.Table\.sql#triggers$'
-        $plan.WarningCount | Should -Be 0
-    }
-
-    It 'orders case-distinct objects by exact name without a false cycle' {
-        $dump = Join-Path $TestDrive 'case-distinct'
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'view/dbo.Item.View.sql' -Sql 'CREATE VIEW dbo.Item AS SELECT 1 AS Id;'
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'view/dbo.A.View.sql' -Sql 'CREATE VIEW dbo.A AS SELECT Id FROM dbo.Item;'
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'view/dbo.item.View~2.sql' -Sql 'CREATE VIEW dbo.item AS SELECT Id FROM dbo.A;'
-
-        $plan = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PlanOnly
-        ($plan.Ordered -join '/') | Should -MatchExactly 'dbo\.Item\.View\.sql#main/.+dbo\.A\.View\.sql#main/.+dbo\.item\.View~2\.sql#main$'
-        $plan.WarningCount | Should -Be 1
-        $caseWarning = @($plan.Warnings.Issues)[0]
-        $caseWarning | Should -MatchExactly 'may collide under a case-insensitive target collation'
-        $caseWarning | Should -MatchExactly '\[dbo\]\.\[Item\]'
-        $caseWarning | Should -MatchExactly '\[dbo\]\.\[item\]'
     }
 
     It 'warns about case-distinct table types in the installer report' {
         $dump = Join-Path $TestDrive 'case-distinct-types'
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'type/dbo.ItemList.UserDefinedTableType.sql' -Sql 'CREATE TYPE dbo.ItemList AS TABLE (Id int);'
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'type/dbo.ITEMLIST.UserDefinedTableType~2.sql' -Sql 'CREATE TYPE dbo.ITEMLIST AS TABLE (Id bigint);'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'type/dbo.ItemList.UserDefinedTableType.sql' -Sql 'CREATE TYPE dbo.ItemList AS TABLE (Id int);'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'type/dbo.ITEMLIST.UserDefinedTableType~2.sql' -Sql 'CREATE TYPE dbo.ITEMLIST AS TABLE (Id bigint);'
 
-        $result = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
+        $result = Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'Fixture'
 
         $lines = @(Select-String -LiteralPath $result.WarningsReport -SimpleMatch 'may collide under a case-insensitive target collation')
         $lines.Count | Should -Be 1
@@ -266,12 +274,12 @@ ALTER TABLE [dbo].[Link] ADD CONSTRAINT [FK_Link_Child] FOREIGN KEY ([ChildId]) 
 
     It 'uses the parent schema for unqualified DML trigger names' {
         $dump = Join-Path $TestDrive 'case-distinct-triggers'
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'schema/lab.Schema.sql' -Sql 'CREATE SCHEMA lab;'
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'table/lab.Item.Table.sql' -Sql 'CREATE TABLE lab.Item (Id int);'
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'trigger/lab.TriggerCase.Trigger.sql' -Sql 'CREATE TRIGGER TriggerCase ON lab.Item AFTER INSERT AS RETURN;'
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'trigger/lab.triggercase.Trigger~2.sql' -Sql 'CREATE TRIGGER lab.triggercase ON lab.Item AFTER UPDATE AS RETURN;'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'schema/lab.Schema.sql' -Sql 'CREATE SCHEMA lab;'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/lab.Item.Table.sql' -Sql 'CREATE TABLE lab.Item (Id int);'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'trigger/lab.TriggerCase.Trigger.sql' -Sql 'CREATE TRIGGER TriggerCase ON lab.Item AFTER INSERT AS RETURN;'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'trigger/lab.triggercase.Trigger~2.sql' -Sql 'CREATE TRIGGER lab.triggercase ON lab.Item AFTER UPDATE AS RETURN;'
 
-        $plan = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PlanOnly
+        $plan = Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'Fixture'
 
         $warning = @($plan.Warnings.Issues | Where-Object { $_ -like '*may collide under a case-insensitive target collation*' })
         $warning.Count | Should -Be 1
@@ -279,41 +287,9 @@ ALTER TABLE [dbo].[Link] ADD CONSTRAINT [FK_Link_Child] FOREIGN KEY ([ChildId]) 
         $warning[0] | Should -MatchExactly '\[lab\]\.\[triggercase\]'
     }
 
-    It 'still resolves a uniquely spelled view through a case-insensitive reference' {
-        $dump = Join-Path $TestDrive 'single-spelling'
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'view/dbo.A.View.sql' -Sql 'CREATE VIEW dbo.A AS SELECT Id FROM dbo.bASE;'
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'view/dbo.Base.View.sql' -Sql 'CREATE VIEW dbo.Base AS SELECT 1 AS Id;'
-
-        $plan = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PlanOnly
-        ($plan.Ordered -join '/') | Should -Match 'dbo\.Base\.View\.sql#main/.+dbo\.A\.View\.sql#main$'
-        $plan.WarningCount | Should -Be 0
-    }
-
-    It 'keeps the previous installer when a SQL folder cannot be enumerated' {
-        $dump = Join-Path $TestDrive 'unreadable-input'
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.Items.Table.sql' -Sql 'CREATE TABLE dbo.Items (Id int NOT NULL);'
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'view/dbo.Look.View.sql' -Sql 'CREATE VIEW dbo.Look AS SELECT Id FROM dbo.Items;'
-        $original = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
-        $before = [IO.File]::ReadAllText($original.InstallPath)
-        $blocked = Join-Path $dump 'view'
-        $directories = @(Get-ChildItem -LiteralPath $dump -Directory)
-        $tables = @(Get-ChildItem -LiteralPath (Join-Path $dump 'table') -File)
-        Mock Get-ChildItem {
-            if ($LiteralPath -eq $blocked) { Write-Error 'Cannot enumerate the view folder.' }
-            elseif ($Directory) { $directories }
-            else { $tables }
-        }
-
-        $ErrorActionPreference = 'Continue'
-        {
-            Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
-        } | Should -Throw '*Cannot enumerate the view folder*'
-        [IO.File]::ReadAllText($original.InstallPath) | Should -BeExactly $before
-    }
-
-    It 'preserves INSERT EXEC WITH RECOMPILE while ordering its referenced procedure' {
+    It 'preserves INSERT EXEC WITH RECOMPILE when shortening a source database reference' {
         $dump = Join-Path $TestDrive 'insert-exec-recompile'
-        $consumer = Write-TestSqlFile -Root $dump -RelativePath 'sp/dbo.AConsumer.StoredProcedure.sql' -Sql @'
+        $consumer = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'sp/dbo.AConsumer.StoredProcedure.sql' -Sql @'
 CREATE PROCEDURE [dbo].[AConsumer] AS
 BEGIN
     DECLARE @captured TABLE (Id int);
@@ -321,7 +297,7 @@ BEGIN
 END;
 GO
 '@
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'sp/dbo.ZProducer.StoredProcedure.sql' -Sql @'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'sp/dbo.ZProducer.StoredProcedure.sql' -Sql @'
 CREATE PROCEDURE [dbo].[ZProducer] AS SELECT 1 AS Id;
 GO
 '@
@@ -333,51 +309,35 @@ BEGIN
 END;
 GO
 '@
-        $result = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'SourceSample' -ScriptDomPath $scriptDomPath -PrepareFiles
+        $result = Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'SourceSample'
         [IO.File]::ReadAllText($consumer).TrimEnd() | Should -BeExactly $expected.TrimEnd()
         $result.WarningCount | Should -Be 0
-        $install = [IO.File]::ReadAllText($result.InstallPath).Replace('\', '/')
-        $producer = $install.IndexOf('sp/dbo.ZProducer.StoredProcedure.sql')
-        $consumerIndex = $install.IndexOf('sp/dbo.AConsumer.StoredProcedure.sql')
-        $producer | Should -BeGreaterThan -1
-        $consumerIndex | Should -BeGreaterThan $producer
     }
 
     It 'accepts LOCK_ESCALATION and the system OLE error procedure without warnings' {
         $dump = Join-Path $TestDrive 'common-schema-operations'
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.Items.Table.sql' -Sql @'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.Items.Table.sql' -Sql @'
 CREATE TABLE dbo.Items (Id int NOT NULL);
 GO
 ALTER TABLE dbo.Items SET (LOCK_ESCALATION = TABLE);
 GO
 '@
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'sp/dbo.UseOle.StoredProcedure.sql' -Sql @'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'sp/dbo.UseOle.StoredProcedure.sql' -Sql @'
 CREATE PROCEDURE dbo.UseOle AS
 BEGIN
     EXEC dbo.sp_OAGetErrorInfo 1;
 END;
 GO
 '@
-        $plan = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PlanOnly
+        $plan = Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'Fixture'
         $plan.WarningCount | Should -Be 0
-    }
-
-    It 'orders a real view named like the OLE system procedure before its consumer' {
-        $dump = Join-Path $TestDrive 'ole-named-view'
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'view/dbo.A.View.sql' -Sql 'CREATE VIEW dbo.A AS SELECT Id FROM dbo.sp_OAGetErrorInfo;'
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'view/dbo.sp_OAGetErrorInfo.View.sql' -Sql 'CREATE VIEW dbo.sp_OAGetErrorInfo AS SELECT 1 AS Id;'
-        $plan = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PlanOnly
-        $order = @($plan.Ordered -replace '\\', '/')
-        $dependency = [array]::IndexOf($order, 'view/dbo.sp_OAGetErrorInfo.View.sql#main')
-        $dependency | Should -BeGreaterThan -1
-        [array]::IndexOf($order, 'view/dbo.A.View.sql#main') | Should -BeGreaterThan $dependency
     }
 
     It 'creates a table trigger before enabling it in a later batch' {
         $dump = Join-Path $TestDrive 'enable-trigger-order'
         $tablePath = 'table/dbo.Items.Table.sql'
-        $triggerPath = "ref_triggers/$tablePath"
-        $null = Write-TestSqlFile -Root $dump -RelativePath $tablePath -Sql @'
+        $triggerPath = 'table/dbo.Items.Table.triggers.sql'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath $tablePath -Sql @'
 CREATE TABLE dbo.Items (Id int NOT NULL);
 GO
 CREATE TRIGGER dbo.TrItems ON dbo.Items AFTER INSERT AS SELECT 1;
@@ -385,7 +345,7 @@ GO
 ENABLE TRIGGER dbo.TrItems ON dbo.Items;
 GO
 '@
-        $result = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
+        $result = Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'Fixture'
         $main = [IO.File]::ReadAllText((Join-Path $dump $tablePath))
         $latePath = Join-Path $dump $triggerPath
         $late = [IO.File]::ReadAllText($latePath)
@@ -393,14 +353,14 @@ GO
         $late.IndexOf('CREATE TRIGGER') | Should -BeGreaterThan -1
         $late.IndexOf('ENABLE TRIGGER') | Should -BeGreaterThan $late.IndexOf('CREATE TRIGGER')
         $result.WarningCount | Should -Be 0
-        $null = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
-        [IO.File]::ReadAllText($latePath) | Should -BeExactly $late
+        $null = Write-TestInstall -Objects $script:fixtureObjects -Root "$dump-again" -SourceDatabase 'Fixture'
+        [IO.File]::ReadAllText((Join-Path "$dump-again" $triggerPath)) | Should -BeExactly $late
     }
 
 
     It 'keeps trigger creation and toggles in order when one toggle shares a batch' {
         $dump = Join-Path $TestDrive 'mixed-trigger-order'
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.Items.Table.sql' -Sql @'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.Items.Table.sql' -Sql @'
 CREATE TABLE dbo.Items (Id int NOT NULL);
 GO
 CREATE TRIGGER dbo.TrItems ON dbo.Items AFTER INSERT AS SELECT 1;
@@ -414,10 +374,10 @@ GO
 CREATE TRIGGER dbo.TrReport ON dbo.Items AFTER INSERT AS SELECT Id FROM dbo.ItemReport;
 GO
 '@
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'view/dbo.ItemReport.View.sql' -Sql 'CREATE VIEW dbo.ItemReport AS SELECT Id FROM dbo.Items;'
-        $result = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'view/dbo.ItemReport.View.sql' -Sql 'CREATE VIEW dbo.ItemReport AS SELECT Id FROM dbo.Items;'
+        $result = Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'Fixture'
         $mainPath = Join-Path $dump 'table/dbo.Items.Table.sql'
-        $latePath = Join-Path $dump 'ref_triggers/table/dbo.Items.Table.sql'
+        $latePath = Join-Path $dump 'table/dbo.Items.Table.triggers.sql'
         $main = [IO.File]::ReadAllText($mainPath)
         $late = [IO.File]::ReadAllText($latePath)
         $late | Should -Match 'CREATE TRIGGER dbo.TrReport'
@@ -426,33 +386,9 @@ GO
             }) -join [char]10
         $statements = [regex]::Matches($sql, '(?m)^(CREATE|DISABLE|ENABLE) TRIGGER dbo\.TrItems')
         ($statements | ForEach-Object { $_.Groups[1].Value }) -join ', ' | Should -BeExactly 'CREATE, DISABLE, DISABLE, ENABLE'
-        $null = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
-        [IO.File]::ReadAllText($mainPath) | Should -BeExactly $main
-        [IO.File]::ReadAllText($latePath) | Should -BeExactly $late
-    }
-
-
-    It 'keeps inline trigger creation before operations in an existing split package' {
-        $dump = Join-Path $TestDrive 'split-trigger-order'
-        $tablePath = 'table/dbo.Items.Table.sql'
-        $main = Write-TestSqlFile -Root $dump -RelativePath $tablePath -Sql @'
-CREATE TABLE dbo.Items (Id int NOT NULL);
-GO
-CREATE OR ALTER TRIGGER dbo.TrItems ON dbo.Items AFTER INSERT AS SELECT 1;
-GO
-DISABLE TRIGGER dbo.TrItems ON dbo.Items;
-ALTER TABLE dbo.Items SET (LOCK_ESCALATION = TABLE);
-GO
-'@
-        $late = Write-TestSqlFile -Root $dump -RelativePath "ref_triggers/$tablePath" -Sql "ENABLE TRIGGER dbo.TrItems ON dbo.Items;`nGO`n"
-        $original = [IO.File]::ReadAllText($main)
-        $result = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
-        [IO.File]::ReadAllText($main).TrimEnd() | Should -BeExactly $original.TrimEnd()
-        [IO.File]::ReadAllText($late).TrimEnd() | Should -BeExactly "ENABLE TRIGGER dbo.TrItems ON dbo.Items;`nGO"
-        $manifest = [IO.File]::ReadAllText($result.InstallPath)
-        $mainIndex = $manifest.IndexOf(":r `"$tablePath`"")
-        $mainIndex | Should -BeGreaterThan -1
-        $manifest.IndexOf(":r `"ref_triggers/$tablePath`"") | Should -BeGreaterThan $mainIndex
+        $null = Write-TestInstall -Objects $script:fixtureObjects -Root "$dump-again" -SourceDatabase 'Fixture'
+        [IO.File]::ReadAllText((Join-Path "$dump-again" 'table/dbo.Items.Table.sql')) | Should -BeExactly $main
+        [IO.File]::ReadAllText((Join-Path "$dump-again" 'table/dbo.Items.Table.triggers.sql')) | Should -BeExactly $late
     }
 
 
@@ -461,17 +397,17 @@ GO
         @{ CaseName = 'four-part columns in the source database'; FromClause = 'SourceSample.dbo.JoinLeft JOIN SourceSample.dbo.JoinRight ON SourceSample.dbo.JoinLeft.Id = SourceSample.dbo.JoinRight.Id'; Expected = 1 }
         @{ CaseName = 'a similarly named table in another database'; FromClause = 'OtherDb.dbo.JoinLeft AS a JOIN SourceSample.dbo.JoinRight AS b ON a.Id = b.Id'; Expected = 0 }
     ) {
-        $dump = Join-Path $TestDrive 'qualified-joins'
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.JoinLeft.Table.sql' -Sql 'CREATE TABLE dbo.JoinLeft (Id int NOT NULL);'
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.JoinRight.Table.sql' -Sql 'CREATE TABLE dbo.JoinRight (Id bigint NOT NULL);'
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'sp/dbo.JoinProbe.StoredProcedure.sql' -Sql "CREATE PROCEDURE dbo.JoinProbe AS SELECT 1 FROM $FromClause;"
+        $dump = Join-Path $TestDrive "qualified-joins-$CaseName"
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.JoinLeft.Table.sql' -Sql 'CREATE TABLE dbo.JoinLeft (Id int NOT NULL);'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.JoinRight.Table.sql' -Sql 'CREATE TABLE dbo.JoinRight (Id bigint NOT NULL);'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'sp/dbo.JoinProbe.StoredProcedure.sql' -Sql "CREATE PROCEDURE dbo.JoinProbe AS SELECT 1 FROM $FromClause;"
         Initialize-MssqlInstallParser $scriptDomPath
         $types = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
         $types.Add('[dbo].[JoinLeft].[Id]', 'int')
         $types.Add('[dbo].[JoinRight].[Id]', 'bigint')
         $context = [pscustomobject]@{ Collation = ''; ColumnTypes = $types; Notice = '' }
 
-        $plan = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'SourceSample' -ScriptDomPath $scriptDomPath -DiagnosticContext $context -PlanOnly
+        $plan = Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'SourceSample' -DiagnosticContext $context
         $warnings = @($plan.Warnings.Issues | Where-Object { $_ -like 'JOIN type mismatch:*' })
 
         $warnings.Count | Should -Be $Expected
@@ -480,10 +416,26 @@ GO
         }
     }
 
-    It 'keeps SMO trigger order after trigger creation exactly once when rebuilding the installer' {
+    It 'compares types for schema-qualified JOIN tables with the same base name' {
+        $dump = Join-Path $TestDrive 'same-name-join'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/a.Item.Table.sql' -Sql 'CREATE TABLE a.Item (Id int NOT NULL);'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/b.Item.Table.sql' -Sql 'CREATE TABLE b.Item (Id bigint NOT NULL);'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'view/dbo.ItemJoin.View.sql' -Sql 'CREATE VIEW dbo.ItemJoin AS SELECT a.Item.Id FROM a.Item JOIN b.Item ON a.Item.Id=b.Item.Id;'
+        $types = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+        $types.Add('[a].[Item].[Id]', 'int')
+        $types.Add('[b].[Item].[Id]', 'bigint')
+        $context = [pscustomobject]@{ Collation = ''; ColumnTypes = $types; Notice = '' }
+        $plan = Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'Fixture' -DiagnosticContext $context
+        $warnings = @($plan.Warnings.Issues | Where-Object { $_ -like 'JOIN type mismatch:*' })
+
+        $warnings.Count | Should -Be 1
+        $warnings[0] | Should -Match 'a\.Item\.Id \(int\) = b\.Item\.Id \(bigint\)'
+    }
+
+    It 'keeps SMO trigger order after trigger creation exactly once' {
         $dump = Join-Path $TestDrive 'smo-trigger-order'
         $rel = 'table/dbo.Items.Table.sql'
-        $null = Write-TestSqlFile -Root $dump -RelativePath $rel -Sql @'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath $rel -Sql @'
 CREATE TABLE dbo.Items (Id int NOT NULL);
 GO
 CREATE TRIGGER dbo.TrFirst ON dbo.Items AFTER INSERT AS SELECT 1;
@@ -495,16 +447,17 @@ GO
 EXEC sys.sp_settriggerorder @triggername=N'[dbo].[TrLast]', @order=N'Last', @stmttype=N'INSERT';
 GO
 '@
-        $result = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
-        $phasePath = Join-Path $dump "ref_triggers/$rel"
+        $result = Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'Fixture'
+        $triggerPath = 'table/dbo.Items.Table.triggers.sql'
+        $phasePath = Join-Path $dump $triggerPath
         $triggerSql = [IO.File]::ReadAllText($phasePath)
         $triggerSql | Should -Match '(?is)CREATE TRIGGER dbo\.TrFirst\b.*sp_settriggerorder @triggername=N''\[dbo\]\.\[TrFirst\]'''
         $triggerSql | Should -Match '(?is)CREATE TRIGGER dbo\.TrLast\b.*sp_settriggerorder @triggername=N''\[dbo\]\.\[TrLast\]'''
         [regex]::Matches($triggerSql, '\bsp_settriggerorder\b').Count | Should -Be 2
         $result.WarningCount | Should -Be 0
 
-        $null = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
-        [IO.File]::ReadAllText($phasePath) | Should -BeExactly $triggerSql
+        $null = Write-TestInstall -Objects $script:fixtureObjects -Root "$dump-again" -SourceDatabase 'Fixture'
+        [IO.File]::ReadAllText((Join-Path "$dump-again" $triggerPath)) | Should -BeExactly $triggerSql
     }
 
     It 'runs legacy SMO bindings after the table, standalone rule and default' {
@@ -512,9 +465,9 @@ GO
         $table = 'table/dbo.Items.Table.sql'
         $rule = 'rule/dbo.Positive.Rule.sql'
         $default = 'default/dbo.One.Default.sql'
-        $null = Write-TestSqlFile -Root $dump -RelativePath $rule -Sql 'CREATE RULE dbo.Positive AS @value > 0;'
-        $null = Write-TestSqlFile -Root $dump -RelativePath $default -Sql 'CREATE DEFAULT dbo.One AS 1;'
-        $null = Write-TestSqlFile -Root $dump -RelativePath $table -Sql @'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath $rule -Sql 'CREATE RULE dbo.Positive AS @value > 0;'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath $default -Sql 'CREATE DEFAULT dbo.One AS 1;'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath $table -Sql @'
 CREATE TABLE dbo.Items (Id int, Quantity int);
 GO
 EXEC sys.sp_bindefault @defname=N'[dbo].[One]', @objname=N'[dbo].[Items].[Quantity]', @futureonly='futureonly';
@@ -522,16 +475,17 @@ GO
 EXEC sys.sp_bindrule @rulename=N'[dbo].[Positive]', @objname=N'[dbo].[Items].[Quantity]', @futureonly='futureonly';
 GO
 '@
-        $result = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
+        $result = Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'Fixture'
         $manifest = @(Get-Content -LiteralPath $result.InstallPath)
-        $bindingPosition = [array]::IndexOf($manifest, ":r ""ref_properties/$table""")
+        $bindings = 'table/dbo.Items.Table.properties.sql'
+        $bindingPosition = [array]::IndexOf($manifest, ":r ""$bindings""")
         $bindingPosition | Should -BeGreaterThan -1
         foreach ($declaration in $table, $rule, $default) {
             $position = [array]::IndexOf($manifest, ":r ""$declaration""")
             $position | Should -BeGreaterThan -1
             $position | Should -BeLessThan $bindingPosition
         }
-        $sql = [IO.File]::ReadAllText((Join-Path $dump "ref_properties/$table"))
+        $sql = [IO.File]::ReadAllText((Join-Path $dump $bindings))
         [regex]::Matches($sql, '\bsp_bindefault\b').Count | Should -Be 1
         [regex]::Matches($sql, '\bsp_bindrule\b').Count | Should -Be 1
         $result.WarningCount | Should -Be 0
@@ -539,7 +493,7 @@ GO
 
     It 'inlines one graph identity index and preserves additional indexes and SQL' {
         $dump = Join-Path $TestDrive 'graph-index-order'
-        $node = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.Nodes.Table.sql' -Sql @'
+        $node = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.Nodes.Table.sql' -Sql @'
 CREATE TABLE [dbo].[Nodes] ([Id] int NOT NULL) AS NODE ON [PRIMARY];
 GO
 CREATE UNIQUE NONCLUSTERED INDEX [GraphIdentity] ON [dbo].[Nodes] ($node_id)
@@ -549,13 +503,13 @@ GO
 CREATE INDEX [ById] ON [dbo].[Nodes] ([Id]);
 GO
 '@
-        $edge = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.Edges.Table.sql' -Sql @'
+        $edge = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.Edges.Table.sql' -Sql @'
 CREATE TABLE [dbo].[Edges] ([Id] int, INDEX [GraphIdentity] UNIQUE NONCLUSTERED ($edge_id)) AS EDGE;
 GO
 CREATE UNIQUE NONCLUSTERED INDEX [ExtraIdentity] ON [dbo].[Edges] ($edge_id);
 GO
 '@
-        $null = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
+        $null = Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'Fixture'
         $nodeSql = [IO.File]::ReadAllText($node)
         $edgeSql = [IO.File]::ReadAllText($edge)
         $nodeSql | Should -Match '(?is)INDEX \[GraphIdentity\] UNIQUE NONCLUSTERED\s*\([$]node_id\).*AS NODE'
@@ -566,26 +520,26 @@ GO
         [regex]::Matches($edgeSql, '\[GraphIdentity\]').Count | Should -Be 1
         $edgeSql | Should -Match 'CREATE UNIQUE NONCLUSTERED INDEX \[ExtraIdentity\]'
 
-        $null = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
-        [IO.File]::ReadAllText($node) | Should -BeExactly $nodeSql
-        [IO.File]::ReadAllText($edge) | Should -BeExactly $edgeSql
+        $null = Write-TestInstall -Objects $script:fixtureObjects -Root "$dump-again" -SourceDatabase 'Fixture'
+        [IO.File]::ReadAllText((Join-Path "$dump-again" 'table/dbo.Nodes.Table.sql')) | Should -BeExactly $nodeSql
+        [IO.File]::ReadAllText((Join-Path "$dump-again" 'table/dbo.Edges.Table.sql')) | Should -BeExactly $edgeSql
     }
 
     It 'retains graph index clustering and included columns without a second index' {
         $dump = Join-Path $TestDrive 'graph-index-options'
-        $node = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.WithIncludes.Table.sql' -Sql @'
+        $node = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.WithIncludes.Table.sql' -Sql @'
 CREATE TABLE dbo.WithIncludes (Id int NOT NULL, Label int) AS NODE;
 GO
 CREATE UNIQUE NONCLUSTERED INDEX [IX_Graph] ON dbo.WithIncludes ($node_id) INCLUDE ([Label]);
 GO
 '@
-        $edge = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.WithClustered.Table.sql' -Sql @'
+        $edge = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.WithClustered.Table.sql' -Sql @'
 CREATE TABLE dbo.WithClustered (Id int NOT NULL) AS EDGE;
 GO
 CREATE UNIQUE CLUSTERED INDEX [IX_Graph] ON dbo.WithClustered ($edge_id);
 GO
 '@
-        $null = Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PrepareFiles
+        $null = Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'Fixture'
         $nodeSql = [IO.File]::ReadAllText($node)
         $edgeSql = [IO.File]::ReadAllText($edge)
         $nodeSql | Should -Match '(?is)INDEX \[IX_Graph\] UNIQUE NONCLUSTERED\s*\([$]node_id\)\s*INCLUDE \(\[Label\]\).*AS NODE'
@@ -594,7 +548,7 @@ GO
         [regex]::Matches($edgeSql, '\[IX_Graph\]').Count | Should -Be 1
     }
 
-    It 'refuses <CaseName> in a schema package' -ForEach @(
+    It 'does not classify <CaseName> as an SMO metadata operation' -ForEach @(
         @{ CaseName = 'an unrelated top-level procedure'; Sql = 'EXEC dbo.Unexpected;' }
         @{ CaseName = 'a cross-database metadata call'; Sql = "EXEC OtherDb.sys.sp_bindrule @rulename=N'dbo.Positive', @objname=N'dbo.Items.Quantity';" }
         @{ CaseName = 'a server-scope trigger call'; Sql = "EXEC sys.sp_settriggerorder @triggername=N'T', @order=N'First', @stmttype=N'LOGON', @namespace=N'SERVER';" }
@@ -606,11 +560,11 @@ GO
         @{ CaseName = 'a four-part metadata call'; Sql = "EXEC TestLink.OtherDb.sys.sp_bindrule @rulename=N'dbo.Positive', @objname=N'dbo.Items.Quantity';" }
         @{ CaseName = 'a linked-server command'; Sql = "EXEC (N'SELECT 1;') AT TestLink;" }
     ) {
-        $dump = Join-Path $TestDrive 'refused-schema-call'
-        $sqlText = 'CREATE TABLE dbo.Items (Id int);' + [char]10 + 'GO' + [char]10 + $Sql
-        $null = Write-TestSqlFile -Root $dump -RelativePath 'table/dbo.Items.Table.sql' -Sql $sqlText
-        {
-            Write-MssqlInstall -DumpPath $dump -SourceDatabase 'Fixture' -ScriptDomPath $scriptDomPath -PlanOnly
-        } | Should -Throw '*Unexpected top-level EXEC*'
+        Initialize-MssqlInstallParser $scriptDomPath
+        $parser = [Microsoft.SqlServer.TransactSql.ScriptDom.TSql160Parser]::new($true)
+        $errors = $null
+        $ast = Read-MssqlInstallSql -Sql $Sql -Parser $parser -Errors ([ref]$errors)
+        $errors.Count | Should -Be 0
+        (Get-MssqlSchemaMetadataCall -Statement $ast.Batches[0].Statements[0] -Parser $parser) | Should -BeNullOrEmpty
     }
 }

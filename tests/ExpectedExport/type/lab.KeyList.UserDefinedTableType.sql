@@ -1,0 +1,8 @@
+CREATE TYPE [lab].[KeyList] AS TABLE(
+	[ParentId] [int] NOT NULL,
+	PRIMARY KEY CLUSTERED 
+(
+	[ParentId] ASC
+)WITH (IGNORE_DUP_KEY = OFF)
+)
+GO

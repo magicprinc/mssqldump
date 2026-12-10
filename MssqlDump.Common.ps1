@@ -18,7 +18,8 @@ function Assert-MssqlSchemaAccess($Connection, [string]$Database) {
 function Open-MssqlSchemaConnection {
     param(
         [string]$Database, [string]$ApplicationName, [string]$Server, [PSCredential]$Credential,
-        [bool]$LocalWindowsAuth, [string]$ModulePath, [bool]$TrustServerCertificate, [switch]$ProfileConnection
+        [bool]$LocalWindowsAuth, [string]$ModulePath, [bool]$TrustServerCertificate, [switch]$ProfileConnection,
+        [switch]$CatalogOnly
     )
     $skipCertificateCheck = [bool]$TrustServerCertificate
     if ($LocalWindowsAuth) {
@@ -65,6 +66,7 @@ function Open-MssqlSchemaConnection {
         $b['TrustServerCertificate'] = $skipCertificateCheck
         $b['Connect Timeout'] = 15
         $b['Application Name'] = $ApplicationName
+        $b['Application Intent'] = 'ReadOnly'
         $b['Pooling'] = $false
         if ($skipCertificateCheck -and !$LocalWindowsAuth) {
             Write-Warning 'TLS remains enabled, but the server certificate will not be verified for this connection.'
@@ -80,6 +82,9 @@ function Open-MssqlSchemaConnection {
             $c = [Microsoft.Data.SqlClient.SqlConnection]::new($b.ConnectionString)
         }
         $c.Open()
+        if ($CatalogOnly) {
+            return [pscustomobject]@{ Connection = $c; Secret = $secret }
+        }
         Assert-MssqlSchemaAccess -Connection $c -Database $Database
         $sc = [Microsoft.SqlServer.Management.Common.ServerConnection]::new($c)
         $sc.StatementTimeout = 45
@@ -105,6 +110,46 @@ function Open-MssqlSchemaConnection {
 
         throw
     }
+}
+
+function Get-MssqlExportDatabase($Connection, [string[]]$Names, [switch]$AllDatabases) {
+    $command = $Connection.CreateCommand()
+    try {
+        $command.CommandText = @'
+SELECT database_id, name, state_desc, COALESCE(HAS_DBACCESS(name), 0)
+FROM sys.databases
+WHERE (@all = 1 AND database_id > 4) OR (@all = 0 AND database_id = DB_ID(@name));
+'@
+        $command.Parameters.Add('@all', [Data.SqlDbType]::Bit).Value = [bool]$AllDatabases
+        $nameParameter = $command.Parameters.Add('@name', [Data.SqlDbType]::NVarChar, 128)
+        $lookups = if ($AllDatabases) { '' }else { $Names }
+        $seen = [Collections.Generic.HashSet[int]]::new()
+        foreach ($name in $lookups) {
+            if ($name.Length -gt 128) {
+                [pscustomobject]@{ Id = 0; Name = $name; Problem = 'Database name exceeds 128 characters.' }
+                continue
+            }
+            $nameParameter.Value = $name
+            $reader = $command.ExecuteReader()
+            try {
+                $found = $false
+                while ($reader.Read()) {
+                    $found = $true
+                    $id = $reader.GetInt32(0)
+                    if (!$seen.Add($id)) { continue }
+                    $problem = if ($reader.GetString(2) -ne 'ONLINE') { $reader.GetString(2) }elseif (!$reader.GetInt32(3)) { 'Database is inaccessible.' }
+                    [pscustomobject]@{ Id = $id; Name = $reader.GetString(1); Problem = $problem }
+                }
+                if (!$found -and !$AllDatabases) {
+                    [pscustomobject]@{ Id = 0; Name = $name; Problem = 'Database does not exist or is not visible.' }
+                }
+            } finally { $reader.Dispose() }
+        }
+    } finally { $command.Dispose() }
+}
+
+function Test-MssqlDatabaseFolderName([string]$Name) {
+    return ($Name -and $Name -notmatch '[<>:"/\\|?*\x00-\x1f]|[. ]$|^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)')
 }
 
 function Get-MssqlDiagnosticContext($Connection) {
@@ -149,6 +194,139 @@ function Test-MssqlSecurityPolicySupport($Database) {
     return [Microsoft.SqlServer.Management.Smo.SmoUtility]::IsSupportedObject(
         [Microsoft.SqlServer.Management.Smo.SecurityPolicy], $Database.ServerVersion,
         $Database.DatabaseEngineType, $Database.DatabaseEngineEdition)
+}
+
+function Get-MssqlSourceOrder($Database, $Objects, $Groups) {
+    $transfer = [Microsoft.SqlServer.Management.Smo.Transfer]::new($Database)
+    $transfer.CopyAllObjects = $false
+    $transfer.CopySchema = $true
+    $transfer.CopyData = $false
+    $transfer.Options.WithDependencies = $false
+    foreach ($group in $Groups.Values) {
+        foreach ($collection in $group) {
+            $property = if ($collection -eq 'Triggers') { 'CopyAllDatabaseTriggers' } else { 'CopyAll' + $collection }
+            $transfer.$property = $true
+        }
+    }
+    $byUrn = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    foreach ($object in $Objects) {
+        $byUrn.Add($object.Urn.Value, $object)
+    }
+    foreach ($urn in $transfer.EnumObjects($true)) {
+        if ($byUrn.ContainsKey($urn.Value)) {
+            $byUrn[$urn.Value]
+            $null = $byUrn.Remove($urn.Value)
+        }
+    }
+    if ($byUrn.Count) { throw 'SMO did not return a dependency order for all selected schema objects.' }
+}
+
+function Get-MssqlDatabaseTriggerOrder($Connection) {
+    $command = $Connection.CreateCommand()
+    try {
+        $command.CommandText = @'
+SELECT t.name, e.type_desc, e.is_first
+FROM sys.triggers AS t
+JOIN sys.trigger_events AS e ON e.object_id = t.object_id
+WHERE t.parent_class = 0 AND (e.is_first = 1 OR e.is_last = 1)
+ORDER BY t.name COLLATE Latin1_General_100_BIN2, e.type_desc COLLATE Latin1_General_100_BIN2;
+'@
+        $reader = $command.ExecuteReader()
+        try {
+            while ($reader.Read()) {
+                [pscustomobject]@{
+                    Name  = $reader.GetString(0)
+                    Event = $reader.GetString(1)
+                    Order = if ($reader.GetBoolean(2)) { 'First' } else { 'Last' }
+                }
+            }
+        } finally { $reader.Dispose() }
+    } finally { $command.Dispose() }
+}
+
+function Get-MssqlQualifiedReference($Connection) {
+    $command = $Connection.CreateCommand()
+    try {
+        $command.CommandText = @'
+SELECT QUOTENAME(OBJECT_SCHEMA_NAME(referencing_id)) + '.' + QUOTENAME(OBJECT_NAME(referencing_id)) AS source_name,
+       CONCAT(QUOTENAME(referenced_server_name) + '.', QUOTENAME(referenced_database_name) + '.',
+              QUOTENAME(referenced_schema_name) + '.', QUOTENAME(referenced_entity_name)) AS target_name
+FROM sys.sql_expression_dependencies
+WHERE referenced_server_name IS NOT NULL OR referenced_database_name IS NOT NULL
+UNION
+SELECT QUOTENAME(SCHEMA_NAME(schema_id)) + '.' + QUOTENAME(name), base_object_name
+FROM sys.synonyms
+WHERE PARSENAME(base_object_name, 4) IS NOT NULL OR PARSENAME(base_object_name, 3) <> DB_NAME()
+ORDER BY source_name, target_name;
+'@
+        $reader = $command.ExecuteReader()
+        try {
+            while ($reader.Read()) { '{0} -> {1}' -f $reader.GetValue(0), $reader.GetValue(1) }
+        } finally { $reader.Dispose() }
+    } finally { $command.Dispose() }
+}
+
+function Assert-MssqlRolePermissionProjection($Connection) {
+    $command = $Connection.CreateCommand()
+    try {
+        # A table grant can overlap a column exception from a different grantor.
+        $command.CommandText = @'
+SELECT TOP (1) 1
+FROM sys.database_permissions AS p
+JOIN sys.database_principals AS r ON r.principal_id = p.grantee_principal_id AND r.type = 'R'
+JOIN sys.database_permissions AS q ON q.class = p.class AND q.major_id = p.major_id
+    AND q.grantee_principal_id = p.grantee_principal_id AND q.type = p.type
+    AND q.grantor_principal_id <> p.grantor_principal_id
+    AND (q.minor_id = p.minor_id OR q.minor_id = 0 OR p.minor_id = 0);
+'@
+        if ($command.ExecuteScalar()) {
+            throw 'Conflicting role permissions from different grantors cannot be issued together as dbo. Use -Security None for a package without permissions.'
+        }
+    } finally { $command.Dispose() }
+}
+
+function Get-MssqlDatabasePermissionScript($Database, $Parser, $Principals, [bool]$RoleProjection) {
+    $sql = [Collections.Generic.List[string]]::new()
+    foreach ($permission in $Database.EnumDatabasePermissions()) {
+        if (!$Principals.Contains($permission.Grantee)) { continue }
+        if (!$RoleProjection -and $permission.Grantor -and $permission.Grantor -cne 'dbo') {
+            throw 'Delegated database permissions require explicit grant ordering. Use -Security None for a package without permissions.'
+        }
+        $identity = ConvertTo-MssqlIdentifier -Name $permission.Grantee -Parser $Parser
+        $actions = $permission.PermissionType.ToString()
+        $line = switch ($permission.PermissionState) {
+            'Grant' { "GRANT $actions TO $identity" }
+            'GrantWithGrant' { "GRANT $actions TO $identity WITH GRANT OPTION" }
+            'Deny' { "DENY $actions TO $identity" }
+            'Revoke' { "REVOKE $actions FROM $identity" }
+        }
+        if ($RoleProjection) {
+            $line += ' AS dbo'
+        } elseif ($permission.Grantor) {
+            $grantor = ConvertTo-MssqlIdentifier -Name $permission.Grantor -Parser $Parser
+            $line += " AS $grantor"
+        }
+        $sql.Add("$line;")
+    }
+    $sql.Sort([StringComparer]::Ordinal)
+    $sql.ToArray()
+}
+
+function Get-MssqlBuiltInUserWithPermission($Connection) {
+    $command = $Connection.CreateCommand()
+    try {
+        $command.CommandText = @'
+SELECT DISTINCT u.name
+FROM sys.database_permissions AS p
+JOIN sys.database_principals AS u ON u.principal_id = p.major_id
+WHERE p.class = 4 AND u.principal_id BETWEEN 1 AND 4
+ORDER BY u.name;
+'@
+        $reader = $command.ExecuteReader()
+        try {
+            while ($reader.Read()) { $reader.GetString(0) }
+        } finally { $reader.Dispose() }
+    } finally { $command.Dispose() }
 }
 
 function Assert-MssqlEmptyOutputDirectory([string]$Path) {

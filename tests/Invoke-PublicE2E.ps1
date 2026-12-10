@@ -18,7 +18,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3.0
+. (Join-Path $PSScriptRoot 'Assert-SqlExport.ps1')
 $root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $root 'MssqlDump.Common.ps1')
 $exporter = Join-Path $root 'Export-MssqlDump.ps1'
 $directGenerator = Join-Path $root 'Write-MssqlInstallFromDatabase.ps1'
 $tempRoot = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath([IO.Path]::GetTempPath()))
@@ -31,6 +33,8 @@ $direct = 'mssqldump_e2e_' + $suffix + '_direct'
 $transactionSource = 'mssqldump_e2e_' + $suffix + '_transaction_source'
 $caseSource = 'mssqldump_e2e_' + $suffix + '_case_source'
 $caseTarget = 'mssqldump_e2e_' + $suffix + '_case_target'
+$graphSource = 'mssqldump_e2e_' + $suffix + '_graph_source'
+$graphTarget = 'mssqldump_e2e_' + $suffix + '_graph_target'
 $created = [Collections.Generic.List[string]]::new()
 $fullTextEnabled = $false
 
@@ -215,6 +219,275 @@ function Invoke-E2EInstall {
     Invoke-E2ESql -Database $Database -InputFile $install | Out-Null
 }
 
+function Test-E2EBatchExport($ExportArgs) {
+    $alpha = "mssqldump_e2e_${suffix}_A section"
+    $beta = "mssqldump_e2e_${suffix}_Beta"
+    $missing = "mssqldump_e2e_${suffix}_0_missing"
+    $testAll = $env:GITHUB_ACTIONS -ceq 'true'
+    if ($testAll -and (Invoke-E2ESql -Database master -Query 'SELECT COUNT(*) AS Total FROM sys.databases WHERE database_id > 4;').Total -ne 0) {
+        throw 'All-database E2E requires an isolated SQL Server without existing user databases.'
+    }
+    foreach ($name in $alpha, $beta) {
+        if ((Invoke-E2ESql -Database master -Query "SELECT DB_ID(N'$name') AS Id;").Id -ne [DBNull]::Value) {
+            throw 'Refusing to reuse a batch fixture database.'
+        }
+        Invoke-E2ESql -Database master -Query "CREATE DATABASE [$name];" | Out-Null
+        $created.Add($name)
+        Invoke-E2ESql -Database $name -Query 'CREATE TABLE dbo.BatchFixture (Id int NOT NULL);' | Out-Null
+    }
+
+    $batch = $ExportArgs.Clone()
+    $batch.Database = @($beta.ToUpperInvariant(), $alpha, $beta)
+    $batch.OutputDirectory = Join-Path $testRoot 'batch-list'
+    $result = @(& $exporter @batch)
+    Assert-E2EEqual -Expected "$alpha/$beta" -Actual (($result | ForEach-Object { Split-Path -Leaf $_.Path }) -join '/') -Context 'Batch result order and canonical names'
+    foreach ($name in $alpha, $beta) {
+        if (!(Test-Path -LiteralPath (Join-Path $batch.OutputDirectory "$name/Install.sql") -PathType Leaf)) {
+            throw 'Batch export did not create an installer in a canonical database directory.'
+        }
+    }
+
+    $batch.Database = @($missing, $alpha)
+    $batch.OutputDirectory = Join-Path $testRoot 'batch-partial'
+    $errorText = try { & $exporter @batch | Out-Null } catch { $_.Exception.Message }
+    if ($errorText -notlike 'Export failed for 1 of 2 databases.*' -or
+        !(Test-Path -LiteralPath (Join-Path $batch.OutputDirectory "$alpha/Install.sql"))) {
+        throw 'A missing database must fail the batch without preventing other exports.'
+    }
+
+    if ($testAll) {
+        $batch.Remove('Database')
+        $batch.AllDatabases = $true
+        $batch.OutputDirectory = Join-Path $testRoot 'batch-all'
+        $result = @(& $exporter @batch)
+        Assert-E2EEqual -Expected "$alpha/$beta" -Actual (($result | ForEach-Object { Split-Path -Leaf $_.Path }) -join '/') -Context 'All databases exclude the system databases'
+        foreach ($name in $alpha, $beta) {
+            Assert-SqlExport -Expected (Join-Path $testRoot "batch-list/$name") -Actual (Join-Path $batch.OutputDirectory $name)
+        }
+        Invoke-E2ESql -Database master -Query "ALTER DATABASE [$beta] SET OFFLINE WITH ROLLBACK IMMEDIATE;" | Out-Null
+        try {
+            $batch.OutputDirectory = Join-Path $testRoot 'batch-offline'
+            $offlineWarnings = @()
+            $offlineError = try { & $exporter @batch -WarningVariable offlineWarnings | Out-Null } catch { $_.Exception.Message }
+            if ($offlineError -notlike 'Export failed for 1 of 2 databases.*' -or
+                ($offlineWarnings -join ' ') -notlike '*OFFLINE*' -or
+                !(Test-Path -LiteralPath (Join-Path $batch.OutputDirectory "$alpha/Install.sql")) -or
+                (Test-Path -LiteralPath (Join-Path $batch.OutputDirectory $beta))) {
+                throw 'An offline database must be reported without preventing the online export.'
+            }
+        } finally {
+            Invoke-E2ESql -Database master -Query "ALTER DATABASE [$beta] SET ONLINE;" | Out-Null
+        }
+    }
+    Write-Output 'Batch export passed: canonical names, order, duplicate requests and failure isolation.'
+}
+
+function Test-E2EFullTextDependency {
+    param([hashtable]$ExportArgs)
+
+    $ftSource = 'mssqldump_e2e_' + $suffix + '_ft_source'
+    foreach ($name in @($ftSource, "${ftSource}_export", "${ftSource}_direct")) {
+        Invoke-E2ESql -Database master -Query "CREATE DATABASE [$name];" | Out-Null
+        $created.Add($name)
+    }
+    Invoke-E2ESql -Database $ftSource -Query @'
+SET ANSI_NULLS ON;
+SET ANSI_PADDING ON;
+SET ANSI_WARNINGS ON;
+SET ARITHABORT ON;
+SET CONCAT_NULL_YIELDS_NULL ON;
+SET NUMERIC_ROUNDABORT OFF;
+SET QUOTED_IDENTIFIER ON;
+CREATE TABLE dbo.Documents (Id int NOT NULL PRIMARY KEY, Body nvarchar(200) NOT NULL);
+GO
+CREATE VIEW dbo.IndexedDocuments WITH SCHEMABINDING AS SELECT Id, Body FROM dbo.Documents;
+GO
+CREATE UNIQUE CLUSTERED INDEX IX_Documents ON dbo.IndexedDocuments (Id);
+CREATE FULLTEXT CATALOG TestCatalog;
+GO
+CREATE FULLTEXT INDEX ON dbo.IndexedDocuments (Body) KEY INDEX IX_Documents ON TestCatalog;
+GO
+CREATE VIEW dbo.IndexedDocMatch AS
+SELECT Id FROM dbo.IndexedDocuments WITH (NOEXPAND) WHERE CONTAINS(Body, N'phrase');
+GO
+'@ | Out-Null
+
+    $ftArgs = $ExportArgs.Clone()
+    $ftArgs.Database = $ftSource
+    foreach ($mode in 'export', 'direct') {
+        $command = if ($mode -eq 'export') { $exporter } else { $directGenerator }
+        $ftArgs.OutputDirectory = Join-Path $testRoot "fulltext-$mode"
+        & $command @ftArgs | Out-Null
+        $target = $ftSource + '_' + $mode
+        Invoke-E2EInstall -Database $target -Folder $ftArgs.OutputDirectory
+        $restored = Invoke-E2ESql -Database $target -Query @'
+SELECT i.name AS KeyName, OBJECT_ID(N'dbo.IndexedDocMatch', N'V') AS DependentView
+FROM sys.fulltext_indexes AS f
+JOIN sys.indexes AS i ON i.object_id = f.object_id AND i.index_id = f.unique_index_id
+WHERE f.object_id = OBJECT_ID(N'dbo.IndexedDocuments', N'V');
+'@
+        Assert-E2EEqual -Expected 'IX_Documents' -Actual $restored.KeyName -Context "$mode Full-Text key"
+        Assert-E2EEqual -Expected $true -Actual ($restored.DependentView -is [int]) -Context "$mode Full-Text dependent view"
+        Write-Output "$mode Full-Text dependency without XTP passed."
+    }
+}
+
+function Test-E2ESecurityExport {
+    param([hashtable]$ExportArgs)
+
+    $securitySource = 'mssqldump_e2e_' + $suffix + '_security'
+    foreach ($name in @($securitySource, "${securitySource}_roles", "${securitySource}_full", "${securitySource}_none")) {
+        Invoke-E2ESql -Database master -Query "CREATE DATABASE [$name];" | Out-Null
+        $created.Add($name)
+    }
+    Invoke-E2ESql -Database $securitySource -Query @'
+CREATE TABLE dbo.PermissionsProbe (Id int NOT NULL, Label varchar(30) NOT NULL);
+CREATE ROLE FixtureReadRole;
+CREATE ROLE FixtureNestedRole;
+CREATE USER FixturePrivate WITHOUT LOGIN;
+ALTER ROLE FixtureReadRole ADD MEMBER FixtureNestedRole;
+ALTER ROLE FixtureReadRole ADD MEMBER FixturePrivate;
+GRANT EXECUTE TO FixtureNestedRole;
+GRANT SELECT ON SCHEMA::dbo TO FixtureNestedRole;
+DENY EXECUTE ON SCHEMA::dbo TO FixtureReadRole;
+GRANT IMPERSONATE ON USER::dbo TO FixtureReadRole;
+GRANT SELECT ON dbo.PermissionsProbe TO FixtureReadRole;
+GRANT UPDATE ON dbo.PermissionsProbe TO public;
+DENY DELETE ON dbo.PermissionsProbe TO FixturePrivate;
+DENY UPDATE ON dbo.PermissionsProbe (Label) TO FixtureNestedRole;
+'@ | Out-Null
+    $securityArgs = $ExportArgs.Clone()
+    $securityArgs.Database = $securitySource
+    foreach ($mode in 'Roles', 'Full', 'None') {
+        $securityArgs.OutputDirectory = Join-Path $testRoot "security-$mode"
+        if ($mode -ne 'Roles') { $securityArgs.Security = $mode }
+        & $exporter @securityArgs | Out-Null
+        $target = $securitySource + '_' + $mode.ToLowerInvariant()
+        Invoke-E2EInstall -Database $target -Folder $securityArgs.OutputDirectory
+        $state = Invoke-E2ESql -Database $target -Query @'
+SELECT (SELECT COUNT(*) FROM sys.database_role_members WHERE role_principal_id=DATABASE_PRINCIPAL_ID(N'FixtureReadRole')
+        AND member_principal_id=DATABASE_PRINCIPAL_ID(N'FixtureNestedRole')) AS NestedRole,
+       (SELECT COUNT(*) FROM sys.database_principals WHERE type='R' AND name IN (N'FixtureReadRole',N'FixtureNestedRole')) AS RolePrincipals,
+       (SELECT COUNT(*) FROM sys.database_principals WHERE name=N'FixturePrivate') AS UserPrincipal,
+       (SELECT COUNT(*) FROM sys.database_role_members WHERE role_principal_id=DATABASE_PRINCIPAL_ID(N'FixtureReadRole')
+        AND member_principal_id=DATABASE_PRINCIPAL_ID(N'FixturePrivate')) AS UserMembership,
+       (SELECT COUNT(*) FROM sys.database_permissions WHERE class=0 AND state='G' AND permission_name='EXECUTE'
+        AND grantee_principal_id=DATABASE_PRINCIPAL_ID(N'FixtureNestedRole')) AS DatabaseGrant,
+       (SELECT COUNT(*) FROM sys.database_permissions WHERE class=3 AND major_id=SCHEMA_ID(N'dbo') AND (
+           (state='G' AND permission_name='SELECT' AND grantee_principal_id=DATABASE_PRINCIPAL_ID(N'FixtureNestedRole'))
+        OR (state='D' AND permission_name='EXECUTE' AND grantee_principal_id=DATABASE_PRINCIPAL_ID(N'FixtureReadRole')))) AS BuiltInSchemaPermissions,
+       (SELECT COUNT(*) FROM sys.database_permissions WHERE class=4 AND major_id=DATABASE_PRINCIPAL_ID(N'dbo')
+        AND state='G' AND permission_name='IMPERSONATE' AND grantor_principal_id=DATABASE_PRINCIPAL_ID(N'dbo')
+        AND grantee_principal_id=DATABASE_PRINCIPAL_ID(N'FixtureReadRole')) AS BuiltInUserPermission,
+       (SELECT COUNT(*) FROM sys.database_permissions WHERE class=1 AND major_id=OBJECT_ID(N'dbo.PermissionsProbe') AND (
+           (state='G' AND permission_name='SELECT' AND grantee_principal_id=DATABASE_PRINCIPAL_ID(N'FixtureReadRole'))
+        OR (state='G' AND permission_name='UPDATE' AND grantee_principal_id=DATABASE_PRINCIPAL_ID(N'public'))
+        OR (state='D' AND permission_name='UPDATE' AND minor_id=COLUMNPROPERTY(major_id,N'Label','ColumnId')
+            AND grantee_principal_id=DATABASE_PRINCIPAL_ID(N'FixtureNestedRole')))) AS RoleObjectPermissions,
+       (SELECT COUNT(*) FROM sys.database_permissions WHERE class=1 AND major_id=OBJECT_ID(N'dbo.PermissionsProbe') AND state='D'
+        AND permission_name='DELETE' AND grantee_principal_id=DATABASE_PRINCIPAL_ID(N'FixturePrivate')) AS UserDeny;
+'@
+        $roles = [int]($mode -ne 'None')
+        $users = [int]($mode -eq 'Full')
+        Assert-E2EEqual -Expected ($roles * 2) -Actual $state.BuiltInSchemaPermissions -Context "$mode permissions on the built-in dbo schema"
+        Assert-E2EEqual -Expected $roles -Actual $state.BuiltInUserPermission -Context "$mode permission on the built-in dbo user"
+        $expected = "$($roles * 2)/$users/$roles/$users/$roles/$($roles * 3)/$users"
+        $actual = "$($state.RolePrincipals)/$($state.UserPrincipal)/$($state.NestedRole)/$($state.UserMembership)/$($state.DatabaseGrant)/$($state.RoleObjectPermissions)/$($state.UserDeny)"
+        Assert-E2EEqual -Expected $expected -Actual $actual -Context "$mode security grant and membership catalog"
+    }
+    Invoke-E2ESql -Database $securitySource -Query @'
+CREATE USER ZDelegator WITHOUT LOGIN;
+GRANT EXECUTE TO ZDelegator WITH GRANT OPTION;
+GRANT EXECUTE TO FixtureReadRole AS ZDelegator;
+'@ | Out-Null
+    $securityArgs.Security = 'Full'
+    $securityArgs.OutputDirectory = Join-Path $testRoot 'security-delegated-full'
+    $fullRejected = $false
+    try { & $exporter @securityArgs | Out-Null }
+    catch {
+        if ($_.Exception.Message -notlike '*Delegated database permissions*') { throw }
+        $fullRejected = $true
+    }
+    if (!$fullRejected -or (Test-Path -LiteralPath (Join-Path $securityArgs.OutputDirectory 'Install.sql'))) {
+        throw 'Full published a package with unsupported delegated permissions.'
+    }
+
+    Invoke-E2ESql -Database $securitySource -Query @'
+CREATE ROLE ZDelegatingRole;
+CREATE ROLE FixtureColumnRole;
+GRANT CREATE VIEW TO ZDelegatingRole WITH GRANT OPTION;
+GRANT CREATE VIEW TO FixtureNestedRole AS ZDelegatingRole;
+GRANT SELECT ON dbo.PermissionsProbe TO ZDelegator WITH GRANT OPTION;
+GRANT SELECT ON dbo.PermissionsProbe TO FixtureColumnRole AS ZDelegator;
+REVOKE SELECT ON dbo.PermissionsProbe (Label) FROM FixtureColumnRole AS ZDelegator;
+DENY UPDATE ON dbo.PermissionsProbe (Label) TO FixtureColumnRole;
+'@ | Out-Null
+    $checkMember = @'
+CREATE USER FixturePermissionCheck WITHOUT LOGIN;
+ALTER ROLE FixtureColumnRole ADD MEMBER FixturePermissionCheck;
+EXECUTE AS USER = N'FixturePermissionCheck';
+SELECT CONCAT(HAS_PERMS_BY_NAME('dbo.PermissionsProbe','OBJECT','SELECT','Id','COLUMN'), '/',
+              HAS_PERMS_BY_NAME('dbo.PermissionsProbe','OBJECT','SELECT','Label','COLUMN'), '/',
+              HAS_PERMS_BY_NAME('dbo.PermissionsProbe','OBJECT','UPDATE','Id','COLUMN'), '/',
+              HAS_PERMS_BY_NAME('dbo.PermissionsProbe','OBJECT','UPDATE','Label','COLUMN')) AS Access;
+REVERT;
+'@
+    Assert-E2EEqual -Expected '1/0/1/0' -Actual (Invoke-E2ESql -Database $securitySource -Query $checkMember).Access -Context 'Source member permissions'
+    $securityArgs.Security = 'Roles'
+    foreach ($path in @($exporter, $directGenerator)) {
+        $label = [IO.Path]::GetFileNameWithoutExtension($path)
+        $securityArgs.OutputDirectory = Join-Path $testRoot "security-delegated-$label"
+        & $path @securityArgs | Out-Null
+        foreach ($file in Get-ChildItem -LiteralPath $securityArgs.OutputDirectory -Filter '*.sql' -File -Recurse) {
+            if ([IO.File]::ReadAllText($file.FullName).Contains('ZDelegator', [StringComparison]::Ordinal)) {
+                throw 'Roles exposed the omitted grantor in SQL.'
+            }
+        }
+        $target = $securitySource + '_' + $label
+        Invoke-E2ESql -Database master -Query "CREATE DATABASE [$target];" | Out-Null
+        $created.Add($target)
+        Invoke-E2EInstall -Database $target -Folder $securityArgs.OutputDirectory
+        Assert-E2EEqual -Expected '1/0/1/0' -Actual (Invoke-E2ESql -Database $target -Query $checkMember).Access -Context "$label restored member permissions"
+        $state = Invoke-E2ESql -Database $target -Query @'
+SELECT COUNT(*) AS Total FROM sys.database_permissions
+WHERE grantor_principal_id=DATABASE_PRINCIPAL_ID(N'dbo') AND (
+    (class=0 AND state='G' AND permission_name='EXECUTE' AND grantee_principal_id=DATABASE_PRINCIPAL_ID(N'FixtureReadRole'))
+ OR (class=0 AND state='G' AND permission_name='CREATE VIEW' AND grantee_principal_id=DATABASE_PRINCIPAL_ID(N'FixtureNestedRole'))
+ OR (class=0 AND state='W' AND permission_name='CREATE VIEW' AND grantee_principal_id=DATABASE_PRINCIPAL_ID(N'ZDelegatingRole'))
+ OR (class=1 AND major_id=OBJECT_ID(N'dbo.PermissionsProbe') AND grantee_principal_id=DATABASE_PRINCIPAL_ID(N'FixtureColumnRole')
+     AND ((state='R' AND permission_name='SELECT') OR (state='D' AND permission_name='UPDATE'))
+     AND minor_id=COLUMNPROPERTY(major_id,N'Label','ColumnId')));
+'@
+        Assert-E2EEqual -Expected 5 -Actual $state.Total -Context "$label permissions issued by dbo"
+    }
+    $securityArgs.OutputDirectory = Join-Path $testRoot 'security-delegated-repeat'
+    & $exporter @securityArgs | Out-Null
+    Assert-SqlExport -Expected (Join-Path $testRoot 'security-delegated-Export-MssqlDump') -Actual $securityArgs.OutputDirectory
+
+    Invoke-E2ESql -Database $securitySource -Query @'
+CREATE ROLE FixtureOverlapRole;
+DENY SELECT ON dbo.PermissionsProbe TO FixtureOverlapRole;
+GRANT SELECT ON dbo.PermissionsProbe (Label) TO FixtureOverlapRole AS ZDelegator;
+'@ | Out-Null
+    $grantors = Invoke-E2ESql -Database $securitySource -Query @'
+SELECT COUNT(DISTINCT grantor_principal_id) AS Grantors, COUNT(DISTINCT minor_id) AS Scopes
+FROM sys.database_permissions
+WHERE class=1 AND major_id=OBJECT_ID(N'dbo.PermissionsProbe')
+  AND grantee_principal_id=DATABASE_PRINCIPAL_ID(N'FixtureOverlapRole') AND permission_name='SELECT';
+'@
+    Assert-E2EEqual -Expected '2/2' -Actual "$($grantors.Grantors)/$($grantors.Scopes)" -Context 'Source has independent table and column grantors'
+    $securityArgs.OutputDirectory = Join-Path $testRoot 'security-conflict'
+    $conflictRejected = $false
+    try { & $exporter @securityArgs | Out-Null }
+    catch {
+        if ($_.Exception.Message -notlike '*Conflicting role permissions*') { throw }
+        $conflictRejected = $true
+    }
+    if (!$conflictRejected -or (Test-Path -LiteralPath (Join-Path $securityArgs.OutputDirectory 'Install.sql'))) {
+        throw 'Roles published a package that combines independent grantors for a column exception.'
+    }
+}
+
 function Assert-E2ETenantPolicy {
     param([string]$Database)
     $query = @'
@@ -266,6 +539,13 @@ SELECT Feature, Actual FROM (
  UNION ALL SELECT 'rowversion', (SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID(N'lab.ParcelExtras') AND name = N'Stamp' AND system_type_id = 189)
  UNION ALL SELECT 'masked column', (SELECT COUNT(*) FROM sys.masked_columns WHERE object_id = OBJECT_ID(N'lab.ParcelExtras') AND name = N'Recipient' AND is_masked = 1)
  UNION ALL SELECT 'DDL trigger', (SELECT COUNT(*) FROM sys.triggers WHERE parent_class = 0 AND name = N'ParcelDdlMarker' AND is_disabled = 0)
+ UNION ALL SELECT 'disabled DDL trigger', (SELECT COUNT(*) FROM sys.triggers WHERE parent_class = 0 AND name = N'ParcelDdlDisabled' AND is_disabled = 1)
+ UNION ALL SELECT 'ordered database trigger pair', (
+   SELECT CASE WHEN COUNT(*) = 4 THEN 1 ELSE 0 END
+   FROM sys.trigger_events AS e JOIN sys.triggers AS t ON t.object_id = e.object_id
+   WHERE t.parent_class = 0 AND e.type_desc IN ('CREATE_TABLE', 'ALTER_TABLE')
+     AND ((t.name = N'ParcelDdlMarker' AND e.is_first = 1) OR (t.name = N'ParcelDdlLast' AND e.is_last = 1))
+ )
  UNION ALL SELECT 'PAGE aligned index partition', (SELECT COUNT(*) FROM sys.partitions p JOIN sys.indexes i ON i.object_id = p.object_id AND i.index_id = p.index_id WHERE i.object_id = OBJECT_ID(N'lab.FixturePartitioned') AND i.name = N'IX_FixturePartitioned_Id' AND p.partition_number = 2 AND p.data_compression_desc = 'PAGE')
  UNION ALL SELECT 'alias type', (
    SELECT COUNT(*) FROM sys.types
@@ -304,68 +584,77 @@ try {
     $features = Invoke-E2ESql -Database master -Query @'
 SELECT CONVERT(varchar(30), SERVERPROPERTY('ProductVersion')) AS ProductVersion,
        CONVERT(int, SERVERPROPERTY('IsFullTextInstalled')) AS FullTextInstalled,
-       CONVERT(int, SERVERPROPERTY('IsXTPSupported')) AS XtpSupported;
+       CONVERT(int, SERVERPROPERTY('IsXTPSupported')) AS XtpSupported,
+       CASE WHEN @@VERSION LIKE '% on Linux %' THEN 1 ELSE 0 END AS RunsOnLinux;
 '@
     if ([int]$features.XtpSupported -ne 1) {
         throw 'Public E2E requires SQL Server with memory-optimized data support.'
     }
     $fullTextEnabled = [int]$features.FullTextInstalled -eq 1
+    $linuxX64 = $IsLinux -and [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -eq 'X64'
+    $referenceServer = [int]$features.RunsOnLinux -eq 1 -and $features.ProductVersion -ceq '16.0.4230.2' -and !$fullTextEnabled
+    $sqlModule = (Get-Command Invoke-Sqlcmd).Module
+    $referenceProfile = $linuxX64 -and $referenceServer -and $sqlModule.Version -eq [version]'22.4.5.1'
+    if ($env:GITHUB_ACTIONS -ceq 'true' -and !$referenceProfile) {
+        throw 'The expected SQL export requires Linux x64 PowerShell, SQL Server 16.0.4230.2 on Linux without Full-Text, and SqlServer 22.4.5.1.'
+    }
     Write-Output "Fixture features: SQL Server $($features.ProductVersion); XTP=on; FullText=$(if ($fullTextEnabled) { 'on' } else { 'off' })."
-    foreach ($name in @($source, $restored, $direct, $caseSource, $caseTarget, $transactionSource)) {
+    $batchArgs = @{Server = $Server }
+    if ($Credential) { $batchArgs.Credential = $Credential }
+    if ($ModulePath) { $batchArgs.ModulePath = $ModulePath }
+    if ($TrustServerCertificate) { $batchArgs.TrustServerCertificate = $true }
+    Test-E2EBatchExport $batchArgs
+    $provision = Join-Path $PSScriptRoot 'ProvisionFixture.sql'
+    foreach ($name in @($source, $restored, $direct, $caseSource, $caseTarget, $transactionSource, $graphSource, $graphTarget)) {
         $exists = Invoke-E2ESql -Database master -Query "SELECT DB_ID(N'$name') AS Id;"
         if ($exists.Id -ne [DBNull]::Value) {
             throw 'Refusing to reuse an existing fixture database.'
         }
         $created.Add($name)
-        $collation = if ($name -in @($caseSource, $caseTarget)) { ' COLLATE Latin1_General_100_CS_AS' } else { '' }
-        Invoke-E2ESql -Database master -Query "CREATE DATABASE [$name]$collation;" | Out-Null
         if ($name -in @($source, $restored, $direct)) {
-            Invoke-E2ESql -Database master -Query "ALTER DATABASE [$name] ADD FILEGROUP [FixtureArchive];" | Out-Null
-            Invoke-E2ESql -Database master -Query "ALTER DATABASE [$name] ADD FILEGROUP [FixtureXtp] CONTAINS MEMORY_OPTIMIZED_DATA;" | Out-Null
-            $dataFile = Invoke-E2ESql -Database master -Query "SELECT physical_name + N'.archive.ndf' AS ArchivePath FROM sys.master_files WHERE database_id = DB_ID(N'$name') AND file_id = 1;"
-            $archivePath = $dataFile.ArchivePath.Replace("'", "''")
-            Invoke-E2ESql -Database master -Query "ALTER DATABASE [$name] ADD FILE (NAME = FixtureArchiveData, FILENAME = N'$archivePath') TO FILEGROUP [FixtureArchive];" | Out-Null
-            $xtpPath = $dataFile.ArchivePath.Replace('.archive.ndf', '.xtp').Replace("'", "''")
-            Invoke-E2ESql -Database master -Query "ALTER DATABASE [$name] ADD FILE (NAME = FixtureXtpData, FILENAME = N'$xtpPath') TO FILEGROUP [FixtureXtp];" | Out-Null
+            Invoke-E2ESql -Database master -InputFile $provision -Variable "SourceDatabase=$name" | Out-Null
+        } else {
+            $collation = if ($name -in @($caseSource, $caseTarget)) { ' COLLATE Latin1_General_100_CS_AS' } else { '' }
+            Invoke-E2ESql -Database master -Query "CREATE DATABASE [$name]$collation;" | Out-Null
         }
     }
+    # Export the current graph definitions after the source has undergone schema changes.
+    $graphPackage = Join-Path $testRoot 'graph-index-after-alter'
+    foreach ($fixture in 'GraphIndexAfterAlter.sql', 'GraphIndexAfterRecreate.sql') {
+        Invoke-E2ESql -Database $graphSource -InputFile (Join-Path $PSScriptRoot $fixture) | Out-Null
+    }
+    & $exporter @batchArgs -Database $graphSource -OutputDirectory $graphPackage | Out-Null
+    Invoke-E2EInstall -Database $graphTarget -Folder $graphPackage
+    $included = Invoke-E2ESql -Database $graphTarget -Query @'
+SELECT COUNT(*) AS IncludedColumnCount FROM sys.index_columns AS c
+JOIN sys.indexes AS i ON i.object_id=c.object_id AND i.index_id=c.index_id
+WHERE i.object_id IN (OBJECT_ID(N'dbo.GraphAfterAlter'), OBJECT_ID(N'dbo.GraphAfterRecreate'))
+  AND i.name=N'IX_Graph' AND c.is_included_column=1 AND COL_NAME(c.object_id, c.column_id)=N'Label';
+'@
+    Assert-E2EEqual -Expected 2 -Actual $included.IncludedColumnCount -Context 'Restored graph index included columns'
+
+    $readSession = Open-MssqlSchemaConnection -Database $source -Server $Server -Credential $Credential `
+        -ApplicationName 'MSSQLDump fixture connection' -ModulePath $ModulePath `
+        -TrustServerCertificate ([bool]$TrustServerCertificate)
+    try {
+        $settings = [Microsoft.Data.SqlClient.SqlConnectionStringBuilder]::new($readSession.Connection.ConnectionString)
+        if ($settings.ApplicationIntent -ne [Microsoft.Data.SqlClient.ApplicationIntent]::ReadOnly) {
+            throw 'The source schema connection must request ReadOnly application intent.'
+        }
+    } finally {
+        $readSession.Connection.Dispose()
+        if ($readSession.Secret) {
+            $readSession.Secret.Dispose()
+        }
+    }
+
     $fixture = Join-Path $PSScriptRoot 'Fixture.sql'
     $fullTextValue = if ($fullTextEnabled) { '1' } else { '0' }
     Invoke-E2ESql -Database $source -InputFile $fixture -Variable @("SourceDatabase=$source", "FullTextEnabled=$fullTextValue") | Out-Null
-    Invoke-E2ESql -Database $source -Query @"
-CREATE TABLE lab.JoinLeft (
-    RefId int NOT NULL,
-    SafeId int NOT NULL,
-    Amount decimal(12,2),
-    LegacyLabel varchar(20) COLLATE SQL_Latin1_General_CP1_CI_AS
-);
-CREATE TABLE lab.JoinRight (
-    RefId bigint NOT NULL,
-    SafeId int NOT NULL,
-    Amount decimal(12,3)
-);
-GO
-CREATE VIEW lab.JoinTypeWarning AS
-SELECT a.RefId FROM [$source].lab.JoinLeft AS a JOIN [$source].lab.JoinRight AS b
-ON (a.RefId = b.RefId AND (NOT (a.Amount = b.Amount) OR a.SafeId = b.SafeId));
-GO
-CREATE VIEW lab.JoinQualifiedTypeWarning AS
-SELECT [$source].lab.JoinLeft.RefId FROM [$source].lab.JoinLeft JOIN [$source].lab.JoinRight
-ON [$source].lab.JoinLeft.RefId = [$source].lab.JoinRight.RefId;
-GO
-CREATE VIEW lab.JoinTypeControl AS
-SELECT a.RefId FROM lab.JoinLeft AS a JOIN lab.JoinRight AS b
-ON CAST(a.RefId AS bigint) = b.RefId AND a.SafeId = b.SafeId
-WHERE a.RefId = b.RefId AND EXISTS (
-    SELECT 1 FROM lab.JoinLeft AS a JOIN lab.JoinRight AS b ON a.SafeId = b.SafeId
-    WHERE a.RefId = b.RefId
-);
-GO
-CREATE VIEW lab.JoinAliasScopeControl AS
-SELECT a.RefId FROM lab.JoinLeft AS a JOIN lab.JoinLeft AS b ON a.RefId = b.RefId
-WHERE EXISTS (SELECT 1 FROM lab.JoinLeft AS a JOIN lab.JoinRight AS b ON a.SafeId = b.SafeId);
-GO
-"@ | Out-Null
+    $lineEndingProbe = 'SELECT CONVERT(varchar(20), CONVERT(varbinary(20), CrLfValue), 2) + ''/'' + CONVERT(varchar(20), CONVERT(varbinary(20), LfValue), 2) AS LiteralBytes FROM lab.LineEndingValues;'
+    $literalBytes = '41000D000A004200/41000A004200'
+    Assert-E2EEqual -Expected $literalBytes -Actual (Invoke-E2ESql -Database $source -Query $lineEndingProbe).LiteralBytes -Context 'Source SQL literal bytes'
+
     Assert-E2EEqual -Expected 2 -Actual ([int](Invoke-E2ESql -Database $source -Query 'SELECT COUNT(*) AS Total FROM lab.Parent;').Total) -Context 'Source seed count'
     Assert-E2EFixtureFeatureSet -Database $source -FullTextEnabled $fullTextEnabled
     $expected = @(Get-E2ECatalog -Database $source)
@@ -383,7 +672,17 @@ GO
     if ($TrustServerCertificate) {
         $exportArgs.TrustServerCertificate = $true
     }
+    if ($fullTextEnabled) {
+        Test-E2EFullTextDependency -ExportArgs $exportArgs
+    }
+    Test-E2ESecurityExport -ExportArgs $exportArgs
     & $exporter @exportArgs | Out-Null
+    if ($referenceProfile) {
+        Assert-SqlExport -Expected (Join-Path $PSScriptRoot 'ExpectedExport') -Actual $exportArgs.OutputDirectory
+        Write-Output 'Expected SQL export matches all paths and bytes.'
+    } else {
+        Write-Output 'Expected SQL export comparison requires the Linux CI profile. Running the installer round trips on this server.'
+    }
     Invoke-E2EInstall -Database $restored -Folder $exportArgs.OutputDirectory
 
     $directArgs = @{Server = $Server; Database = $source; OutputDirectory = (Join-Path $testRoot 'direct') }
@@ -396,7 +695,19 @@ GO
     if ($TrustServerCertificate) {
         $directArgs.TrustServerCertificate = $true
     }
-    & $directGenerator @directArgs | Out-Null
+    $directResult = & $directGenerator @directArgs
+    $dependencyReport = [IO.File]::ReadAllText($directResult.Dependencies)
+    $qualifiedParent = "[lab].[ParentNames] -> [$source].[lab].[Parent]"
+    if ($directResult.CrossDatabaseReferences -lt 1 -or !$dependencyReport.Contains($qualifiedParent, [StringComparison]::Ordinal)) {
+        throw 'Direct dependency report lost the database-qualified reference recorded by SQL Server.'
+    }
+    foreach ($package in @($exportArgs.OutputDirectory, $directArgs.OutputDirectory)) {
+        $manifest = [IO.File]::ReadAllText((Join-Path $package 'Install.sql'))
+        Assert-E2EEqual -Expected $false -Actual $manifest.Contains("`r") -Context "$package Install.sql CR characters"
+        $viewFile = Get-ChildItem -LiteralPath $package -Recurse -File -Filter '*LineEndingValues*.sql'
+        $viewSql = [IO.File]::ReadAllText($viewFile.FullName)
+        Assert-E2EEqual -Expected $true -Actual ($viewSql -cmatch '(?<!\r)\nGO\n\z') -Context "$package generated GO separator"
+    }
     $filegroupWarnings = foreach ($report in @(
             (Join-Path $exportArgs.OutputDirectory 'Install.warnings.txt')
             (Join-Path $directArgs.OutputDirectory 'Install.dependencies.txt')
@@ -420,13 +731,22 @@ GO
         }
     }
     # Memory-optimized DDL cannot run inside a user transaction. Exercise rollback on a disk-based package.
+    Invoke-E2ESql -Database $transactionSource -Query 'CREATE SEQUENCE dbo.SampleSequence AS int START WITH 1;' | Out-Null
+    $sequenceArgs = $directArgs.Clone()
+    $sequenceArgs.Database = $transactionSource
+    $sequenceArgs.OutputDirectory = Join-Path $testRoot 'sequence-only'
+    $sequence = & $directGenerator @sequenceArgs
+    if (![IO.File]::ReadAllText($sequence.Install).Contains('SampleSequence.Sequence.sql', [StringComparison]::Ordinal)) {
+        throw 'Direct generator did not include the only object in the source database.'
+    }
     Invoke-E2ESql -Database $transactionSource -Query 'CREATE TABLE dbo.TransactionSample (Id int NOT NULL);' | Out-Null
     $failed = Join-Path $testRoot 'failed'
     $failureArgs = $directArgs.Clone()
     $failureArgs.Database = $transactionSource
     $failureArgs.OutputDirectory = $failed
     & $directGenerator @failureArgs | Out-Null
-    $objects = Join-Path $failed 'objects'
+    $objects = Join-Path $failed 'fault-injection'
+    $null = [IO.Directory]::CreateDirectory($objects)
     [IO.File]::WriteAllText((Join-Path $objects '9997.rollback.sql'), "CREATE TABLE dbo.E2E_RollbackProbe (Id int NOT NULL);`nGO`n")
     [IO.File]::WriteAllText((Join-Path $objects '9998.fail.sql'), "CREATE TABLE dbo.E2E_Failure (Id int, Id int);`nGO`n")
     [IO.File]::WriteAllText((Join-Path $objects '9999.marker.sql'), "CREATE TABLE dbo.E2E_LaterMarker (Id int NOT NULL);`nGO`n")
@@ -436,7 +756,7 @@ GO
     if ($installText.IndexOf($commit, [StringComparison]::Ordinal) -lt 0) {
         throw 'Expected transactional installer for failure injection.'
     }
-    $injected = ':r "objects/9997.rollback.sql"' + "`nGO`n" + ':r "objects/9998.fail.sql"' + "`nGO`n" + ':r "objects/9999.marker.sql"' + "`nGO`n"
+    $injected = ':r "fault-injection/9997.rollback.sql"' + "`nGO`n" + ':r "fault-injection/9998.fail.sql"' + "`nGO`n" + ':r "fault-injection/9999.marker.sql"' + "`nGO`n"
     [IO.File]::WriteAllText($failedInstall, $installText.Replace($commit, $injected + $commit))
     $start = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
     $start.ArgumentList.Add('-NoProfile')
@@ -572,6 +892,15 @@ END CATCH;
             throw "Catalog mismatch in $target. $($samples -join ' / ')"
         }
         Assert-E2EFixtureFeatureSet -Database $target -FullTextEnabled $fullTextEnabled
+        Assert-E2EEqual -Expected 0 -Actual ([int](Invoke-E2ESql -Database $target -Query 'SELECT COUNT(*) AS Total FROM lab.DdlOrderLog;').Total) -Context "$target no DDL trigger fired during installation"
+        $ddlProbe = @'
+BEGIN TRANSACTION;
+CREATE TABLE lab.DdlProbe (Id int);
+SELECT STRING_AGG(StepName, ',') WITHIN GROUP (ORDER BY StepNo) AS Steps FROM lab.DdlOrderLog;
+ROLLBACK TRANSACTION;
+'@
+        Assert-E2EEqual -Expected 'first,last' -Actual ([string](Invoke-E2ESql -Database $target -Query $ddlProbe).Steps) -Context "$target database DDL trigger sequence"
+        Assert-E2EEqual -Expected $literalBytes -Actual (Invoke-E2ESql -Database $target -Query $lineEndingProbe).LiteralBytes -Context "$target SQL literal bytes"
         Assert-E2EEqual -Expected 0 -Actual ([int](Invoke-E2ESql -Database $target -Query 'SELECT COUNT(*) AS Total FROM lab.Parent;').Total) -Context "$target seed rows"
         Assert-E2EEqual -Expected 0 -Actual ([int](Invoke-E2ESql -Database $target -Query 'SELECT COUNT(*) AS Total FROM lab.ParentNames;').Total) -Context "$target view binding"
         Assert-E2EEqual -Expected 0 -Actual ([int](Invoke-E2ESql -Database $target -Query 'SELECT lab.ParentCount() AS Total;').Total) -Context "$target function binding"
@@ -667,22 +996,13 @@ WHERE p.object_id = OBJECT_ID(N'lab.FixturePartitioned') AND p.index_id = 0 AND 
     }
 
     $exportRoot = $exportArgs.OutputDirectory
-    $firstFiles = @(Get-ChildItem -LiteralPath $exportRoot -Recurse -File -Filter '*.sql' |
-            ForEach-Object { [IO.Path]::GetRelativePath($exportRoot, $_.FullName).Replace('\', '/') } | Sort-Object -CaseSensitive)
     foreach ($target in @($restored, $direct)) {
         $exportAgain = Join-Path $testRoot "export-again-$target"
         $reexportArgs = $exportArgs.Clone()
         $reexportArgs.Database = $target
         $reexportArgs.OutputDirectory = $exportAgain
         & $exporter @reexportArgs | Out-Null
-        $secondFiles = @(Get-ChildItem -LiteralPath $exportAgain -Recurse -File -Filter '*.sql' |
-                ForEach-Object { [IO.Path]::GetRelativePath($exportAgain, $_.FullName).Replace('\', '/') } | Sort-Object -CaseSensitive)
-        Assert-E2EEqual -Expected ($firstFiles -join [char]10) -Actual ($secondFiles -join [char]10) -Context "$target re-exported SQL file paths"
-        foreach ($relative in $firstFiles) {
-            $firstHash = (Get-FileHash -LiteralPath (Join-Path $exportRoot $relative) -Algorithm SHA256).Hash
-            $secondHash = (Get-FileHash -LiteralPath (Join-Path $exportAgain $relative) -Algorithm SHA256).Hash
-            Assert-E2EEqual -Expected $firstHash -Actual $secondHash -Context "$target re-exported $relative bytes"
-        }
+        Assert-SqlExport -Expected $exportRoot -Actual $exportAgain
     }
 
     Write-Output 'Public SQL Server E2E passed: exporter, direct generator, catalog, binding, re-export, and included DDL failure.'
