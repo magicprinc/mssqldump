@@ -1,3 +1,5 @@
 /tests/Fixture.sql text eol=lf
 /tests/ProvisionFixture.sql text eol=lf
 /tests/ExpectedExport/**/*.sql -text
+/bin/mssqldump.cmd text eol=crlf
+/bin/mssqldump text eol=lf

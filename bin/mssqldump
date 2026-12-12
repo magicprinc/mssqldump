@@ -1,0 +1,9 @@
+#!/bin/sh
+# Copyright © 2026 Andrej Fink (magicprinc)
+# Use the exporter's built-in help when started without arguments.
+if [ "$#" -eq 0 ]; then
+    set -- -?
+fi
+
+# Find the exporter at the root of the checkout and return its exit status.
+exec pwsh -NoLogo -NoProfile -File "$(dirname "$0")/../Export-MssqlDump.ps1" "$@"

@@ -29,6 +29,22 @@ $login = Get-Credential
 
 On Windows, omit `-Credential` to connect with your Windows account. Use `-LocalWindowsAuth` for the default local SQL Server instance. The default output is `./mssqldump/<Database>`. Run `Get-Command ./Export-MssqlDump.ps1 -Syntax` to see valid parameter sets.
 
+Use the matching launcher from Command Prompt or a POSIX shell. Both require PowerShell 7.3 or later on PATH. Run either launcher without arguments to see help.
+
+In Windows Command Prompt, run
+
+```bat
+bin\mssqldump.cmd -Profile Orders -OutputDirectory "Orders schema"
+```
+
+In a POSIX shell, run
+
+```sh
+./bin/mssqldump -Profile Orders -OutputDirectory "Orders schema"
+```
+
+For a database list or a PowerShell credential object, call `Export-MssqlDump.ps1` from PowerShell. Both launchers accept `-AllDatabases`.
+
 ### Export several databases
 
 ```powershell

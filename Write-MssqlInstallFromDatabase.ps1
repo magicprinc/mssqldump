@@ -1,4 +1,4 @@
-# Copyright © 2026 Andrej Fink (magicprince)
+# Copyright © 2026 Andrej Fink (magicprinc)
 
 <#
 .SYNOPSIS
