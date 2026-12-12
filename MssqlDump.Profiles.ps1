@@ -1,5 +1,13 @@
 # Copyright © 2026 Andrej Fink (magicprince)
 
+<#
+.SYNOPSIS
+Loads and resolves named SQL Server connection profiles.
+.DESCRIPTION
+The wizard loads this file before saving profiles. The exporter loads it when
+-Profile is supplied, then uses the resolved settings to connect.
+#>
+
 #requires -Version 7.3
 
 function Get-MssqlProfilePath {

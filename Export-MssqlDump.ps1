@@ -4,21 +4,21 @@
 .SYNOPSIS
 Exports a SQL Server schema into separate SQL files without SSMS or data rows.
 .DESCRIPTION
-Connects to the named database, verifies schema visibility, and scripts objects with
-Microsoft SqlServer (SMO). Writes only to a new or empty directory. Preserves source
-definitions where possible, then creates Install.sql and Install.warnings.txt. The
-source database is not changed. The default output is ./mssqldump/<Database>
-relative to the caller's current directory.
+Run after installing the SqlServer module. To use a saved profile, run
+New-MssqlDumpProfile.ps1 first. The exporter reads schema metadata and writes
+object SQL, Install.sql, and Install.warnings.txt. For a database list or
+-AllDatabases, the output directory contains one folder per database.
 .EXAMPLE
 ./Export-MssqlDump.ps1 -Profile Test -AllDatabases -OutputDirectory './test-schemas'
+.EXAMPLE
+./Export-MssqlDump.ps1 -Profile Test -Database Orders,Billing -OutputDirectory './test-schemas'
 .EXAMPLE
 ./Export-MssqlDump.ps1 -Server 'sql-test.example.org' -Credential $credential -Database 'Example'
 .EXAMPLE
 ./Export-MssqlDump.ps1 -LocalWindowsAuth -Database 'Example' -OutputDirectory './Example-new'
 .NOTES
-See README.md for dependency and installation details. LocalWindowsAuth uses Windows
-shared memory only. Linux requires -Server and -Credential. A failed export can leave
-partial files; the script does not delete or overwrite them.
+The default package path is ./mssqldump/<Database>. Review Install.warnings.txt
+before applying Install.sql to a prepared, empty target database.
 #>
 
 #requires -Version 7.3

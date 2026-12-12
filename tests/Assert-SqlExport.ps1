@@ -1,5 +1,14 @@
 # Copyright © 2026 Andrej Fink (magicprince)
 
+<#
+.SYNOPSIS
+Compares two SQL exports by relative path and exact file bytes.
+.DESCRIPTION
+The round-trip tests load this check after generating a package and report any
+added, missing, or changed SQL files.
+#>
+
+
 function Assert-SqlExport([string]$Expected, [string]$Actual) {
     if (!(Test-Path -LiteralPath $Expected -PathType Container)) {
         throw "Missing reference SQL export: $Expected"

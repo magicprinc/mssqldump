@@ -1,5 +1,13 @@
 # Copyright © 2026 Andrej Fink (magicprince)
 
+<#
+.SYNOPSIS
+Tests SQL package layout, statement handling, and diagnostics.
+.DESCRIPTION
+Run through build.ps1. These tests pass prepared SQL to the package writer without
+a database connection.
+#>
+
 BeforeAll {
     $sourceRoot = Split-Path -Parent $PSScriptRoot
     . (Join-Path $sourceRoot 'MssqlDump.Common.ps1')

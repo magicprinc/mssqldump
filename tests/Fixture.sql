@@ -1,3 +1,5 @@
+-- Creates the synthetic parcel schema and seed rows used in the round trip.
+-- Run after ProvisionFixture.sql, with the fixture database selected. See tests/README.md.
 :ON ERROR EXIT
 CREATE SCHEMA lab;
 GO

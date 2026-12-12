@@ -4,9 +4,11 @@
 .SYNOPSIS
 Builds Install.sql with SQLCMD includes from a database schema.
 .DESCRIPTION
-Use the same schema exporter and retain the Install.dependencies.txt report name.
-LocalWindowsAuth uses Windows shared memory only; Linux requires -Server and
--Credential.
+Calls Export-MssqlDump.ps1 for one live database and writes
+Install.dependencies.txt alongside the package. Run this command before
+applying the generated Install.sql to a prepared, empty target database.
+.EXAMPLE
+./Write-MssqlInstallFromDatabase.ps1 -Profile Orders -OutputDirectory './Orders-install'
 #>
 
 #requires -Version 7.3

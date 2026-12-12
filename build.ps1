@@ -1,5 +1,16 @@
 # Copyright © 2026 Andrej Fink (magicprince)
 
+<#
+.SYNOPSIS
+Runs the project checks and tests.
+.DESCRIPTION
+Run the default checks before running integration tests on a disposable SQL Server.
+.EXAMPLE
+./build.ps1
+.EXAMPLE
+./build.ps1 -Integration -Server 'tcp:127.0.0.1,1433' -Credential $credential -TrustServerCertificate
+#>
+
 #requires -Version 7.3
 [CmdletBinding()]
 param(

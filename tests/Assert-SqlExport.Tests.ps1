@@ -1,5 +1,12 @@
 # Copyright © 2026 Andrej Fink (magicprince)
 
+<#
+.SYNOPSIS
+Tests which file differences the SQL export comparison detects.
+.DESCRIPTION
+Run through build.ps1. These tests use small temporary files.
+#>
+
 BeforeAll {
     . (Join-Path $PSScriptRoot 'Assert-SqlExport.ps1')
 }

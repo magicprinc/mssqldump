@@ -4,7 +4,8 @@
 .SYNOPSIS
 Writes a schema package using the order supplied by live SQL Server metadata.
 .DESCRIPTION
-The exporter passes object definitions and their order in memory.
+The exporter loads this file after connecting and passes the object definitions
+and their order in memory. The writer emits the SQL files, report, and installer.
 .NOTES
 Install.sql targets a new, empty database and runs with Invoke-Sqlcmd as dbo.
 Review warnings and external dependencies before installation. See README.md.

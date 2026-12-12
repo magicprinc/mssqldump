@@ -1,5 +1,13 @@
 # Copyright © 2026 Andrej Fink (magicprince)
 
+<#
+.SYNOPSIS
+Runs an installer expected to fail in a separate PowerShell process.
+.DESCRIPTION
+The public integration test calls this helper after preparing its fixture and
+checks that the failed installation returns a nonzero exit code.
+#>
+
 #requires -Version 7.3
 [CmdletBinding()]
 param(

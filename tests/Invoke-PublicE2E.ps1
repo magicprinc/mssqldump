@@ -1,13 +1,16 @@
 # Copyright © 2026 Andrej Fink (magicprince)
 
-#requires -Version 7.3
 <#
 .SYNOPSIS
 Tests a public schema-only round trip on one explicitly selected disposable SQL Server.
 .DESCRIPTION
-Creates three uniquely named databases with the mssqldump_e2e_ prefix and drops only those
-names in finally. The server and credentials are supplied by the caller; no profile is read.
+Creates isolated fixtures, exports and restores their schemas, and compares
+the results. Run after the unit tests against a disposable SQL Server.
+.EXAMPLE
+./build.ps1 -Integration -Server 'tcp:127.0.0.1,1433' -Credential $credential -TrustServerCertificate
 #>
+
+#requires -Version 7.3
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$Server,

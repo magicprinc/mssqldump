@@ -4,8 +4,11 @@
 .SYNOPSIS
 Adds and verifies a named SQL Server connection profile.
 .DESCRIPTION
-Checks the connection and schema visibility before saving the profile. SQL
-credentials go in a registered local Microsoft SecretStore vault.
+Run before using -Profile on either export command. The wizard asks for the
+connection details and verifies schema access before saving the profile.
+SQL credentials go in a registered local Microsoft SecretStore vault.
+.EXAMPLE
+./New-MssqlDumpProfile.ps1
 #>
 
 #requires -Version 7.3

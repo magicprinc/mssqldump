@@ -1,5 +1,13 @@
 # Copyright © 2026 Andrej Fink (magicprince)
 
+<#
+.SYNOPSIS
+Provides shared SQL Server connections and catalog queries.
+.DESCRIPTION
+The exporter loads this file before connecting. The profile wizard also uses it to
+verify schema access before saving a connection profile.
+#>
+
 #requires -Version 7.3
 
 function Assert-MssqlSchemaAccess($Connection, [string]$Database) {

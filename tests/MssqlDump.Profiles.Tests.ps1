@@ -1,5 +1,12 @@
 # Copyright © 2026 Andrej Fink (magicprince)
 
+<#
+.SYNOPSIS
+Tests named profile parsing, validation, and updates.
+.DESCRIPTION
+Run through build.ps1. The tests supply temporary profiles and credentials.
+#>
+
 BeforeAll {
     $sourceRoot = Split-Path -Parent $PSScriptRoot
     . (Join-Path $sourceRoot 'MssqlDump.Profiles.ps1')

@@ -1,3 +1,5 @@
+-- Creates an empty fixture database and its required filegroups.
+-- Run in master with the SourceDatabase SQLCMD variable before running Fixture.sql.
 :ON ERROR EXIT
 USE master;
 GO

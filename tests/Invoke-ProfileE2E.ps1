@@ -1,6 +1,5 @@
 # Copyright © 2026 Andrej Fink (magicprince)
 
-#requires -Version 7.3
 <#
 .SYNOPSIS
 Exercises the profile wizard, SecretStore, and both SQL entry points.
@@ -9,8 +8,11 @@ Run in an empty disposable Linux PowerShell container sharing the network of a
 disposable SQL Server container. Supply its test-only MSSQL_SA_PASSWORD through
 the environment. The test creates databases and a vault inside those containers
 and expects the caller to remove both containers afterwards.
+.EXAMPLE
+pwsh -NoProfile -File ./tests/Invoke-ProfileE2E.ps1
 #>
 
+#requires -Version 7.3
 $ErrorActionPreference = 'Stop'
 if ($IsWindows -or $HOME -ne '/root' -or !(Test-Path -LiteralPath '/.dockerenv') -or !$env:MSSQL_SA_PASSWORD -or $env:XDG_DATA_HOME) {
     throw 'Use an isolated disposable Linux container with its default home directory.'
