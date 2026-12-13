@@ -13,7 +13,7 @@ verify schema access before saving a connection profile.
 function Assert-MssqlSchemaAccess($Connection, [string]$Database) {
     $verify = $Connection.CreateCommand()
     try {
-        $verify.CommandText = "SELECT CASE WHEN DB_NAME()=@db AND HAS_PERMS_BY_NAME(DB_NAME(),'DATABASE','VIEW DEFINITION')=1 THEN 1 ELSE 0 END"
+        $verify.CommandText = "SELECT CASE WHEN DB_ID(@db)=DB_ID() AND HAS_PERMS_BY_NAME(DB_NAME(),'DATABASE','VIEW DEFINITION')=1 THEN 1 ELSE 0 END"
         $verify.Parameters.Add('@db', [System.Data.SqlDbType]::NVarChar, 128).Value = $Database
         if ([int]$verify.ExecuteScalar() -ne 1) {
             throw 'Wrong database or no VIEW DEFINITION; refusing an incomplete dump.'

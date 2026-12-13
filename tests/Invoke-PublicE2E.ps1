@@ -857,6 +857,12 @@ WHERE i.object_id IN (OBJECT_ID(N'dbo.GraphAfterAlter'), OBJECT_ID(N'dbo.GraphAf
         $caseArgs.Database = $caseSource
         $caseArgs.OutputDirectory = Join-Path $testRoot 'case-export'
         $caseDirect = $caseArgs.Clone()
+        # Use a spelling that the server resolves to the same database, even though its catalog is case-sensitive.
+        $alternateCase = $caseSource.ToUpperInvariant()
+        $sameDatabase = Invoke-E2ESql -Database $caseSource -Query "SELECT CASE WHEN DB_ID(N'$alternateCase') = DB_ID() THEN 1 ELSE 0 END AS Matches;"
+        if ($sameDatabase.Matches -eq 1) {
+            $caseDirect.Database = $alternateCase
+        }
         $caseDirect.OutputDirectory = Join-Path $testRoot 'case-direct'
         $caseSecondLocale = $caseArgs.Clone()
         $caseSecondLocale.OutputDirectory = Join-Path $testRoot 'case-turkish'
