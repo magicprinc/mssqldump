@@ -51,6 +51,13 @@ Describe 'MSSQL connection profiles' {
         (Resolve-MssqlProfile -Path $script:profileFile -Name 'local' -Database 'Replacement').Database | Should -Be 'Replacement'
     }
 
+    It 'keeps SQL Server database names containing spaces in profiles' {
+        [IO.File]::WriteAllText($script:profileFile, '{"local":{"server":"lpc:.","database":"Orders Archive","auth":"windows"}}')
+
+        (Resolve-MssqlProfile -Path $script:profileFile -Name 'local').Database | Should -BeExactly 'Orders Archive'
+        (Resolve-MssqlProfile -Path $script:profileFile -Name 'local' -Database 'Orders History').Database | Should -BeExactly 'Orders History'
+    }
+
     It 'rejects a foreign vault reference or a mixed legacy profile before resolving a vault' {
         Mock Assert-MssqlProfileVault { throw 'Unexpected vault access.' }
         $fixture = '{"foreign":{"server":"db.example.com","database":"Fixture","auth":"sql","vault":"Local","secret":"unrelated"},"mixed":{"type":"mssql","auth":"sql"}}'

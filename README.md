@@ -19,7 +19,7 @@ Download the source ZIP from the [latest release](https://github.com/magicprinc/
 Install-Module SqlServer -RequiredVersion 22.4.5.1 -Scope CurrentUser
 ```
 
-Use a login without write permissions. Grant it `VIEW DEFINITION` on the source database and `SELECT` on `sys.sql_expression_dependencies` for dependency analysis. MSSQLDump requests `ApplicationIntent=ReadOnly` for source connections. SQL Server permissions enforce which operations the login can perform. Point the exporter at a new or empty folder.
+Use a read-only login. In each source database, map it to a user with `CONNECT`, `VIEW DEFINITION`, and `SELECT` on `sys.sql_expression_dependencies`. Grant these permissions directly or through a role. Source connections request `ApplicationIntent=ReadOnly`. Point the exporter at a new or empty folder.
 
 ```powershell
 $login = Get-Credential
@@ -29,7 +29,7 @@ $login = Get-Credential
 
 On Windows, omit `-Credential` to connect with your Windows account. Use `-LocalWindowsAuth` for the default local SQL Server instance. The default output is `./mssqldump/<Database>`. Run `Get-Command ./Export-MssqlDump.ps1 -Syntax` to see valid parameter sets.
 
-Use the matching launcher from Command Prompt or a POSIX shell. Both require PowerShell 7.3 or later on PATH. Run either launcher without arguments to see help.
+The launcher examples below use a clone of this repository. Both require PowerShell 7.3 or later on PATH. Run either launcher without arguments to see help.
 
 In Windows Command Prompt, run
 
@@ -52,7 +52,7 @@ For a database list or a PowerShell credential object, call `Export-MssqlDump.ps
 ./Export-MssqlDump.ps1 -Profile Test -AllDatabases -OutputDirectory './all-test-schemas'
 ```
 
-Batch exports run in alphabetical order and create one folder per database using its exact SQL Server name. `-AllDatabases` selects visible user databases and excludes `master`, `model`, `msdb`, and `tempdb`. If an export fails, the remaining databases are still attempted and the batch reports failure. Existing packages are never overwritten.
+Batch exports run in alphabetical order and create one folder per database using its exact SQL Server name. `-AllDatabases` selects visible user databases and excludes `master`, `model`, `msdb`, and `tempdb`. Both batch modes connect to `master`. The login must be able to connect there and see the requested databases. If an export fails, the remaining databases are still attempted and the batch reports failure. Existing packages are never overwritten.
 
 Related SQL sits with its object. For example, `table/dbo.Order.Table.sql` and `table/dbo.Order.Table.keys.sql` share a folder. `Install.sql` runs each file in dependency order.
 
@@ -63,6 +63,8 @@ On success, the exporter returns `Path`, `Install`, and `WarningsReport`. If the
 Keep the whole output folder. `Install.sql` includes the object files by relative path, and `Install.warnings.txt` lists unresolved or external references and parsing warnings.
 
 `Install.sql` and the batch separators MSSQLDump adds use LF on every platform. SQL definitions keep their original line endings, including those inside string literals.
+
+Service Broker queues and services are outside the current export.
 
 ## Save a connection profile
 
@@ -102,7 +104,7 @@ finally {
 }
 ```
 
-The installer keeps external database references. Recognized static references to the original database are shortened so they resolve in the target database. Dynamic SQL still uses the original text. Prepare a memory-optimized filegroup and container before installing a schema that uses them. Before running `Install.sql`, create the named filegroups listed in the installer report and add a data file to each. If the report lists names that differ only by case, use the source catalog collation or another collation that keeps those names distinct.
+The installer keeps external database references. Recognized static references to the original database are shortened so they resolve in the target database. Dynamic SQL still uses the original text. Prepare a memory-optimized filegroup and container before installing a schema that uses them. Before running `Install.sql`, create the named filegroups listed in the installer report and add a data file to each. If the report lists names that differ only by case, use the source catalog collation or another collation that keeps those names distinct. This includes a custom schema such as `[DBO]` that differs only by case from the built-in `dbo` schema.
 
 Reports flag legacy collations and suggest a newer collation where a known candidate exists. Check string comparisons, sorting and unique keys before changing collation. Connected exports also report simple JOIN equalities between local columns with different resolved types.
 

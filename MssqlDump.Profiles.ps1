@@ -41,7 +41,7 @@ function Get-MssqlProfileText([System.Text.Json.Nodes.JsonNode]$Node) {
 }
 
 function Assert-MssqlProfileDatabase([string]$Database) {
-    if ($Database -notmatch '^[A-Za-z0-9_][A-Za-z0-9_.-]*$') {
+    if ([string]::IsNullOrWhiteSpace($Database) -or $Database.Length -gt 128) {
         throw 'Specify a valid database name with -Database or in the profile.'
     }
 }

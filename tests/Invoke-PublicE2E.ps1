@@ -36,6 +36,7 @@ $direct = 'mssqldump_e2e_' + $suffix + '_direct'
 $transactionSource = 'mssqldump_e2e_' + $suffix + '_transaction_source'
 $caseSource = 'mssqldump_e2e_' + $suffix + '_case_source'
 $caseTarget = 'mssqldump_e2e_' + $suffix + '_case_target'
+$caseDirectTarget = 'mssqldump_e2e_' + $suffix + '_case_direct'
 $graphSource = 'mssqldump_e2e_' + $suffix + '_graph_source'
 $graphTarget = 'mssqldump_e2e_' + $suffix + '_graph_target'
 $created = [Collections.Generic.List[string]]::new()
@@ -249,6 +250,15 @@ function Test-E2EBatchExport($ExportArgs) {
             throw 'Batch export did not create an installer in a canonical database directory.'
         }
     }
+
+    $directArgs = $ExportArgs.Clone()
+    $directArgs.Database = $alpha
+    $directArgs.OutputDirectory = Join-Path $testRoot 'direct-database-with-space'
+    & $directGenerator @directArgs | Out-Null
+    $tablePath = 'table/dbo.BatchFixture.Table.sql'
+    $expectedTable = [IO.File]::ReadAllText((Join-Path $batch.OutputDirectory "$alpha/$tablePath"))
+    $directTable = [IO.File]::ReadAllText((Join-Path $directArgs.OutputDirectory $tablePath))
+    Assert-E2EEqual -Expected $expectedTable -Actual $directTable -Context 'Direct installer exports a database with spaces'
 
     $batch.Database = @($missing, $alpha)
     $batch.OutputDirectory = Join-Path $testRoot 'batch-partial'
@@ -608,7 +618,7 @@ SELECT CONVERT(varchar(30), SERVERPROPERTY('ProductVersion')) AS ProductVersion,
     if ($TrustServerCertificate) { $batchArgs.TrustServerCertificate = $true }
     Test-E2EBatchExport $batchArgs
     $provision = Join-Path $PSScriptRoot 'ProvisionFixture.sql'
-    foreach ($name in @($source, $restored, $direct, $caseSource, $caseTarget, $transactionSource, $graphSource, $graphTarget)) {
+    foreach ($name in @($source, $restored, $direct, $caseSource, $caseTarget, $caseDirectTarget, $transactionSource, $graphSource, $graphTarget)) {
         $exists = Invoke-E2ESql -Database master -Query "SELECT DB_ID(N'$name') AS Id;"
         if ($exists.Id -ne [DBNull]::Value) {
             throw 'Refusing to reuse an existing fixture database.'
@@ -617,7 +627,7 @@ SELECT CONVERT(varchar(30), SERVERPROPERTY('ProductVersion')) AS ProductVersion,
         if ($name -in @($source, $restored, $direct)) {
             Invoke-E2ESql -Database master -InputFile $provision -Variable "SourceDatabase=$name" | Out-Null
         } else {
-            $collation = if ($name -in @($caseSource, $caseTarget)) { ' COLLATE Latin1_General_100_CS_AS' } else { '' }
+            $collation = if ($name -in @($caseSource, $caseTarget, $caseDirectTarget)) { ' COLLATE Latin1_General_100_CS_AS' } else { '' }
             Invoke-E2ESql -Database master -Query "CREATE DATABASE [$name]$collation;" | Out-Null
         }
     }
@@ -831,28 +841,43 @@ WHERE i.object_id IN (OBJECT_ID(N'dbo.GraphAfterAlter'), OBJECT_ID(N'dbo.GraphAf
     }
 
     try {
-        foreach ($database in @($caseSource, $caseTarget)) {
+        foreach ($database in @($caseSource, $caseTarget, $caseDirectTarget)) {
             Assert-E2EEqual -Expected 'Latin1_General_100_CS_AS' -Actual ([string](Invoke-E2ESql -Database $database -Query 'SELECT CONVERT(sysname, DATABASEPROPERTYEX(DB_NAME(), N''Collation'')) AS Collation;').Collation) -Context "$database case-sensitive collation"
         }
+        Invoke-E2ESql -Database $caseSource -Query 'CREATE SCHEMA [DBO];' | Out-Null
+        Invoke-E2ESql -Database $caseSource -Query 'CREATE TABLE dbo.Item (LowerId int NOT NULL); CREATE TABLE [DBO].Item (UpperId bigint NOT NULL);' | Out-Null
         Invoke-E2ESql -Database $caseSource -Query 'CREATE SCHEMA lab;' | Out-Null
         Invoke-E2ESql -Database $caseSource -Query 'CREATE PROCEDURE lab.EchoCase AS SELECT 11 AS Marker;' | Out-Null
         Invoke-E2ESql -Database $caseSource -Query 'CREATE PROCEDURE lab.echocase AS SELECT 22 AS Marker;' | Out-Null
         Assert-E2EEqual -Expected 11 -Actual ([int](Invoke-E2ESql -Database $caseSource -Query 'EXEC lab.EchoCase;').Marker) -Context 'Case source upper procedure'
         Assert-E2EEqual -Expected 22 -Actual ([int](Invoke-E2ESql -Database $caseSource -Query 'EXEC lab.echocase;').Marker) -Context 'Case source lower procedure'
+        Invoke-E2ESql -Database $caseSource -Query 'CREATE PROCEDURE lab.I AS SELECT 33 AS Marker;' | Out-Null
+        Invoke-E2ESql -Database $caseSource -Query 'CREATE PROCEDURE lab.i AS SELECT 44 AS Marker;' | Out-Null
         $caseArgs = $exportArgs.Clone()
         $caseArgs.Database = $caseSource
         $caseArgs.OutputDirectory = Join-Path $testRoot 'case-export'
-        & $exporter @caseArgs | Out-Null
         $caseDirect = $caseArgs.Clone()
         $caseDirect.OutputDirectory = Join-Path $testRoot 'case-direct'
-        & $directGenerator @caseDirect | Out-Null
+        $caseSecondLocale = $caseArgs.Clone()
+        $caseSecondLocale.OutputDirectory = Join-Path $testRoot 'case-turkish'
+        $originalCulture = [cultureinfo]::CurrentCulture
+        try {
+            [cultureinfo]::CurrentCulture = [cultureinfo]::GetCultureInfo('en-US')
+            & $exporter @caseArgs | Out-Null
+            [cultureinfo]::CurrentCulture = [cultureinfo]::GetCultureInfo('tr-TR')
+            & $exporter @caseSecondLocale | Out-Null
+            & $directGenerator @caseDirect | Out-Null
+        } finally {
+            [cultureinfo]::CurrentCulture = $originalCulture
+        }
+        Assert-SqlExport -Expected $caseArgs.OutputDirectory -Actual $caseSecondLocale.OutputDirectory
         $caseWarningCounts = foreach ($report in @(
                 (Join-Path $caseArgs.OutputDirectory 'Install.warnings.txt')
                 (Join-Path $caseDirect.OutputDirectory 'Install.dependencies.txt')
             )) {
             @(Select-String -LiteralPath $report -SimpleMatch 'may collide under a case-insensitive target collation').Count
         }
-        Assert-E2EEqual -Expected '1,1' -Actual ($caseWarningCounts -join ',') -Context 'Case sensitivity warnings in both installer reports'
+        Assert-E2EEqual -Expected '3,3' -Actual ($caseWarningCounts -join ',') -Context 'Case sensitivity warnings in both installer reports'
         $paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($file in Get-ChildItem -LiteralPath $caseArgs.OutputDirectory -Recurse -File -Filter '*.sql') {
             $relative = [IO.Path]::GetRelativePath($caseArgs.OutputDirectory, $file.FullName)
@@ -863,6 +888,19 @@ WHERE i.object_id IN (OBJECT_ID(N'dbo.GraphAfterAlter'), OBJECT_ID(N'dbo.GraphAf
         Invoke-E2EInstall -Database $caseTarget -Folder $caseArgs.OutputDirectory
         Assert-E2EEqual -Expected 11 -Actual ([int](Invoke-E2ESql -Database $caseTarget -Query 'EXEC lab.EchoCase;').Marker) -Context 'Case target upper procedure'
         Assert-E2EEqual -Expected 22 -Actual ([int](Invoke-E2ESql -Database $caseTarget -Query 'EXEC lab.echocase;').Marker) -Context 'Case target lower procedure'
+        Invoke-E2EInstall -Database $caseDirectTarget -Folder $caseDirect.OutputDirectory
+        foreach ($target in $caseTarget, $caseDirectTarget) {
+            $layout = Invoke-E2ESql -Database $target -Query @'
+SELECT CASE WHEN SCHEMA_ID(N'dbo') <> SCHEMA_ID(N'DBO')
+    AND COL_LENGTH(N'dbo.Item', N'LowerId') = 4
+    AND COL_LENGTH(N'DBO.Item', N'UpperId') = 8 THEN 1 ELSE 0 END AS Matches;
+'@
+            Assert-E2EEqual -Expected 1 -Actual $layout.Matches -Context "$target preserves dbo and DBO separately"
+        }
+        foreach ($report in (Join-Path $caseArgs.OutputDirectory 'Install.warnings.txt'), (Join-Path $caseDirect.OutputDirectory 'Install.dependencies.txt')) {
+            $warnings = @(Select-String -LiteralPath $report -SimpleMatch 'Schema [DBO] differs from built-in [dbo] only by case.')
+            Assert-E2EEqual -Expected 1 -Actual $warnings.Count -Context "$report warns about the custom DBO schema"
+        }
     } catch {
         $regressionErrors.Add("Case-sensitive procedure round trip failed: $($_.Exception.Message)")
     }

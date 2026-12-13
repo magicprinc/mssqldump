@@ -160,11 +160,12 @@ function Test-MssqlDatabaseFolderName([string]$Name) {
     return ($Name -and $Name -notmatch '[<>:"/\\|?*\x00-\x1f]|[. ]$|^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)')
 }
 
-function Get-MssqlDiagnosticContext($Connection) {
+function Get-MssqlDiagnosticContext($Connection, $DatabaseNameComparer) {
     $context = [pscustomobject]@{
-        Collation   = ''
-        ColumnTypes = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
-        Notice      = ''
+        Collation            = ''
+        ColumnTypes          = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+        DatabaseNameComparer = $DatabaseNameComparer
+        Notice               = ''
     }
     $command = $Connection.CreateCommand()
     try {
@@ -264,7 +265,8 @@ WHERE referenced_server_name IS NOT NULL OR referenced_database_name IS NOT NULL
 UNION
 SELECT QUOTENAME(SCHEMA_NAME(schema_id)) + '.' + QUOTENAME(name), base_object_name
 FROM sys.synonyms
-WHERE PARSENAME(base_object_name, 4) IS NOT NULL OR PARSENAME(base_object_name, 3) <> DB_NAME()
+WHERE PARSENAME(base_object_name, 4) IS NOT NULL
+   OR (PARSENAME(base_object_name, 3) IS NOT NULL AND COALESCE(DB_ID(PARSENAME(base_object_name, 3)), -1) <> DB_ID())
 ORDER BY source_name, target_name;
 '@
         $reader = $command.ExecuteReader()

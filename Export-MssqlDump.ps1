@@ -155,9 +155,19 @@ function Invoke-MssqlDatabaseExport {
         $counts = [ordered]@{}
         $objects = [Collections.Generic.List[object]]::new()
         $enabledDdlTriggers = [Collections.Generic.List[string]]::new()
+        $builtInSchemas = @('dbo', 'guest', 'sys', 'INFORMATION_SCHEMA', 'db_owner', 'db_accessadmin', 'db_securityadmin', 'db_ddladmin', 'db_backupoperator', 'db_datareader', 'db_datawriter', 'db_denydatareader', 'db_denydatawriter')
         $builtInSchemaPermissions = [Collections.Generic.List[string]]::new()
         $permissionScope = if ($roleProjection) { , $principals }
         $reservedPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $compareObjectName = [Comparison[object]] {
+            param($left, $right)
+
+            if ($left.PSObject.Properties['Schema']) {
+                $schemaOrder = [StringComparer]::Ordinal.Compare($left.Schema, $right.Schema)
+                if ($schemaOrder) { return $schemaOrder }
+            }
+            [StringComparer]::Ordinal.Compare($left.Name, $right.Name)
+        }
         # Sort objects for stable output across exports.
         foreach ($folder in $groups.Keys) {
             $counts[$folder] = 0
@@ -183,9 +193,10 @@ function Invoke-MssqlDatabaseExport {
                 if ($prefetchType) {
                     $db.PrefetchObjects($prefetchType, $o)
                 }
-                foreach ($obj in @($db.$collection | Sort-Object -CaseSensitive Schema, Name)) {
-                    if ($null -eq $obj) { continue }
-                    if ($folder -eq 'schema' -and ($obj.Name -in @('dbo', 'guest', 'sys', 'INFORMATION_SCHEMA', 'db_owner', 'db_accessadmin', 'db_securityadmin', 'db_ddladmin', 'db_backupoperator', 'db_datareader', 'db_datawriter', 'db_denydatareader', 'db_denydatawriter'))) {
+                $collectionObjects = @($db.$collection | Where-Object { $null -ne $_ })
+                [Array]::Sort($collectionObjects, $compareObjectName)
+                foreach ($obj in $collectionObjects) {
+                    if ($folder -eq 'schema' -and [Array]::IndexOf($builtInSchemas, $obj.Name) -ge 0) {
                         if ($o.Permissions) {
                             # The target already has these schemas. Apply their permissions after creating principals.
                             foreach ($permission in (Get-MssqlSmoPermissionStatement -Object $obj -Options $o -Parser $parser -Principals $permissionScope)) {
@@ -252,7 +263,7 @@ function Invoke-MssqlDatabaseExport {
         }
         if (!$counts['fulltext']) { $counts.Remove('fulltext') }
         if (!$counts['securitypolicy']) { $counts.Remove('securitypolicy') }
-        $diagnosticContext = Get-MssqlDiagnosticContext $c
+        $diagnosticContext = Get-MssqlDiagnosticContext -Connection $c -DatabaseNameComparer ($db.Parent.GetStringComparer())
         $objects = @(Get-MssqlSourceOrder -Database $db -Objects $objects -Groups $groups)
         for ($i = 0; $i -lt $objects.Count; $i++) {
             $objects[$i].Rank = $i
@@ -276,7 +287,7 @@ function Invoke-MssqlDatabaseExport {
         $null = [IO.Directory]::CreateDirectory($dest)
         Assert-MssqlEmptyOutputDirectory $dest
         $stage = $dest
-        $install = Write-MssqlInstall -DumpPath $dest -SourceDatabase $Database -ScriptDomPath $dom `
+        $install = Write-MssqlInstall -DumpPath $dest -SourceDatabase $db.Name -ScriptDomPath $dom `
             -SourceObjects $objects -DiagnosticContext $diagnosticContext -ReportName $reportName `
             -QualifiedReferences $qualifiedReferences -EnabledDdlTriggers $enabledDdlTriggers.ToArray() `
             -DatabasePermissions $databasePermissions

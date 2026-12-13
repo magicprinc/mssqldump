@@ -75,6 +75,30 @@ Describe 'Role permission scripting' {
     }
 }
 
+if ($IsWindows) {
+    Describe 'Windows launcher' {
+        It 'returns the exporter exit status when the environment defines ERRORLEVEL' {
+            $launcher = Join-Path $sourceRoot 'bin/mssqldump.cmd'
+            $savedErrorLevel = $env:ERRORLEVEL
+            try {
+                $env:ERRORLEVEL = '0'
+                $failure = & $launcher -Profile Test -Database 'Orders Archive' -AllDatabases 2>&1
+                $failureCode = $LASTEXITCODE
+                $env:ERRORLEVEL = '1'
+                $help = & $launcher '-?' 2>&1
+                $helpCode = $LASTEXITCODE
+            } finally {
+                $env:ERRORLEVEL = $savedErrorLevel
+            }
+
+            ($failure -join ' ') | Should -Match 'Specify either -Database or -AllDatabases'
+            $failureCode | Should -Be 1
+            ($help -join ' ') | Should -Match 'Exports a SQL Server schema'
+            $helpCode | Should -Be 0
+        }
+    }
+}
+
 Describe 'Live install package' {
     BeforeEach {
         $script:fixtureObjects = [Collections.Generic.List[object]]::new()
@@ -88,6 +112,9 @@ Describe 'Live install package' {
 
         {
             & (Join-Path $sourceRoot 'Export-MssqlDump.ps1') -Server 'invalid;server' -Database 'Fixture' -OutputDirectory $destination
+        } | Should -Throw '*not empty*'
+        {
+            & (Join-Path $sourceRoot 'Write-MssqlInstallFromDatabase.ps1') -Server 'invalid;server' -Database 'Orders Archive' -OutputDirectory $destination
         } | Should -Throw '*not empty*'
         [IO.File]::ReadAllText($sentinel) | Should -Be 'untouched'
     }
@@ -140,6 +167,50 @@ END;
         @(Select-String -LiteralPath $result.WarningsReport -SimpleMatch 'Required filegroup: FixtureArchive.').Count | Should -Be 1
         (Select-String -LiteralPath $result.WarningsReport -SimpleMatch 'Required filegroup: PRIMARY.' -Quiet) | Should -BeFalse
         [IO.File]::ReadAllText($scheme) | Should -BeExactly $sql
+    }
+
+    It 'preserves a reference to a different case-sensitive database and reports it as external' {
+        $dump = Join-Path $TestDrive 'case-sensitive-database-reference'
+        $procedure = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'sp/dbo.ReadItems.sql' -Sql @"
+CREATE PROCEDURE dbo.ReadItems AS
+SELECT Id FROM [Orders].dbo.Items
+UNION ALL SELECT Id FROM [orders].dbo.Items;
+"@
+        $context = [pscustomobject]@{
+            Collation = ''; ColumnTypes = $null; Notice = ''; DatabaseNameComparer = [StringComparer]::Ordinal
+        }
+
+        $result = Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'Orders' -DiagnosticContext $context
+
+        $definition = [IO.File]::ReadAllText($procedure)
+        $definition | Should -MatchExactly 'FROM dbo\.Items'
+        $definition | Should -MatchExactly 'FROM \[orders\]\.dbo\.Items'
+        $definition | Should -Not -MatchExactly 'FROM \[Orders\]\.dbo\.Items'
+        [IO.File]::ReadAllText($result.WarningsReport) | Should -MatchExactly 'External prerequisite: orders\.dbo\.Items'
+    }
+
+    It 'reports named filegroups in table and index placement once and ignores partition schemes and defaults' {
+        $dump = Join-Path $TestDrive 'ordinary-filegroups'
+        $sql = @"
+CREATE TABLE dbo.Archived (Id int NOT NULL) ON [Archive];
+CREATE NONCLUSTERED INDEX IX_Archived ON dbo.Archived(Id) ON [IndexArchive];
+CREATE NONCLUSTERED INDEX IX_ArchivedCopy ON dbo.Archived(Id) ON [IndexArchive];
+CREATE TABLE dbo.Constrained (Id int NOT NULL,
+    CONSTRAINT PK_Constrained PRIMARY KEY NONCLUSTERED (Id) ON [ConstraintArchive]) ON [PRIMARY];
+CREATE TABLE dbo.WithLob (Id int NOT NULL, Payload nvarchar(max)) ON [PRIMARY] TEXTIMAGE_ON [LobArchive];
+CREATE TABLE dbo.Partitioned (Id int NOT NULL) ON [FixtureLayout](Id);
+CREATE TABLE dbo.DefaultPlacement (Id int NOT NULL) ON [default];
+"@
+        $file = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.Archived.Table.sql' -Sql $sql
+
+        $result = Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'Fixture'
+
+        foreach ($group in 'Archive', 'IndexArchive', 'ConstraintArchive', 'LobArchive') {
+            @(Select-String -LiteralPath $result.WarningsReport -SimpleMatch "Required filegroup: $group.").Count |
+                Should -Be 1 -Because "the filegroup $group is required for restoration"
+        }
+        (Select-String -LiteralPath $result.WarningsReport -Pattern 'Required filegroup: (FixtureLayout|default|PRIMARY)\.' -Quiet) | Should -BeFalse
+        [IO.File]::ReadAllText($file) | Should -BeExactly $sql
     }
 
     It 'reports actual legacy COLLATE clauses and ignores modern collations and SQL text' {
@@ -556,7 +627,7 @@ GO
         [regex]::Matches($edgeSql, '\[IX_Graph\]').Count | Should -Be 1
     }
 
-    It 'does not classify <CaseName> as an SMO metadata operation' -ForEach @(
+    It 'does not move <CaseName> to the trigger phase' -ForEach @(
         @{ CaseName = 'an unrelated top-level procedure'; Sql = 'EXEC dbo.Unexpected;' }
         @{ CaseName = 'a cross-database metadata call'; Sql = "EXEC OtherDb.sys.sp_bindrule @rulename=N'dbo.Positive', @objname=N'dbo.Items.Quantity';" }
         @{ CaseName = 'a server-scope trigger call'; Sql = "EXEC sys.sp_settriggerorder @triggername=N'T', @order=N'First', @stmttype=N'LOGON', @namespace=N'SERVER';" }
@@ -573,6 +644,6 @@ GO
         $errors = $null
         $ast = Read-MssqlInstallSql -Sql $Sql -Parser $parser -Errors ([ref]$errors)
         $errors.Count | Should -Be 0
-        (Get-MssqlSchemaMetadataCall -Statement $ast.Batches[0].Statements[0] -Parser $parser) | Should -BeNullOrEmpty
+        (Test-MssqlTriggerOrderCall -Statement $ast.Batches[0].Statements[0] -Parser $parser) | Should -BeNullOrEmpty
     }
 }

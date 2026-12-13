@@ -19,7 +19,7 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Local')][switch]$LocalWindowsAuth,
     [Parameter(Mandatory, ParameterSetName = 'Server')]
     [Parameter(Mandatory, ParameterSetName = 'Local')]
-    [Parameter(ParameterSetName = 'Profile')][ValidatePattern('^[A-Za-z0-9_][A-Za-z0-9_.-]*$')][string]$Database,
+    [Parameter(ParameterSetName = 'Profile')][ValidateNotNullOrEmpty()][string]$Database,
     [Parameter(Mandatory)][string]$OutputDirectory,
     [string]$ModulePath,
     [switch]$TrustServerCertificate,

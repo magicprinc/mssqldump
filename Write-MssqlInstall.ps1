@@ -29,12 +29,33 @@ function Get-MssqlFullTextPhase([string]$StatementType) {
     }
 }
 
-function Get-MssqlPartitionFilegroupWarning($Statements) {
+function Get-MssqlFilegroupWarning($Statements) {
     foreach ($statement in $Statements) {
-        if ($statement -is [Microsoft.SqlServer.TransactSql.ScriptDom.CreatePartitionSchemeStatement]) {
-            foreach ($filegroup in $statement.FileGroups) {
-                if ($filegroup.Value -ine 'PRIMARY') { "Required filegroup: $($filegroup.Value)." }
+        $filegroups = if ($statement -is [Microsoft.SqlServer.TransactSql.ScriptDom.CreatePartitionSchemeStatement]) {
+            $statement.FileGroups
+        } else {
+            if ($statement -is [Microsoft.SqlServer.TransactSql.ScriptDom.CreateTableStatement] -and
+                $statement.TextImageOn -and $statement.TextImageOn.Value -ine 'default') {
+                $statement.TextImageOn
             }
+            $definitions = @(
+                $statement
+                if ($statement.PSObject.Properties['Definition'] -and $statement.Definition -is [Microsoft.SqlServer.TransactSql.ScriptDom.TableDefinition]) {
+                    $statement.Definition.TableConstraints
+                    $statement.Definition.Indexes
+                    foreach ($column in $statement.Definition.ColumnDefinitions) { $column.Constraints }
+                }
+            )
+            foreach ($definition in $definitions) {
+                if (!$definition.PSObject.Properties['OnFileGroupOrPartitionScheme']) { continue }
+                $placement = $definition.OnFileGroupOrPartitionScheme
+                if ($placement -and !$placement.PartitionSchemeColumns.Count -and $placement.Name.Value -ine 'default') {
+                    $placement.Name
+                }
+            }
+        }
+        foreach ($filegroup in $filegroups) {
+            if ($filegroup.Value -ine 'PRIMARY') { "Required filegroup: $($filegroup.Value)." }
         }
     }
 }
@@ -60,10 +81,10 @@ function Get-MssqlSqlCollationWarning($Ast) {
     }
 }
 
-function Get-MssqlJoinTypeWarning($Joins, $ColumnTypes, [string]$SourceDatabase) {
+function Get-MssqlJoinTypeWarning($Joins, $ColumnTypes, [string]$SourceDatabase, $DatabaseNameComparer) {
     if (!$ColumnTypes -or !$ColumnTypes.Count) { return }
     foreach ($join in $Joins) {
-        [MssqlInstallAstVisitor]::JoinTypeWarnings($join, $ColumnTypes, $SourceDatabase)
+        [MssqlInstallAstVisitor]::JoinTypeWarnings($join, $ColumnTypes, $SourceDatabase, $DatabaseNameComparer)
     }
 }
 
@@ -81,6 +102,9 @@ function Add-MssqlDeclaredName($Names, $Statements, [string]$DefaultSchema, $Ste
         if ($kind -eq 'CreateSchemaStatement') {
             $scope = 'schema'
             $qualified = '[' + $name.Value.Replace(']', ']]') + ']'
+            if ($name.Value -ieq 'dbo' -and $name.Value -cne 'dbo') {
+                $null = $Step.Issues.Add("Schema $qualified differs from built-in [dbo] only by case. Use a case-sensitive target and avoid this schema name in new databases.")
+            }
         } else {
             $scope = if ($kind -like 'CreateType*') { 'type' }else { 'object' }
             $schema = if ($name.SchemaIdentifier) { $name.SchemaIdentifier.Value }
@@ -162,14 +186,14 @@ public sealed class MssqlInstallAstVisitor : TSqlFragmentVisitor {
  private static string JoinTableKey(string schema, string table) {
      return schema + "\0" + table;
  }
- private static void AddJoinAlias(TableReference reference, Dictionary<string, NamedTableReference> aliases, string sourceDatabase) {
+ private static void AddJoinAlias(TableReference reference, Dictionary<string, NamedTableReference> aliases, string sourceDatabase, IComparer<string> databaseNames) {
      if (reference is JoinTableReference nested) {
-         AddJoinAlias(nested.FirstTableReference, aliases, sourceDatabase);
-         AddJoinAlias(nested.SecondTableReference, aliases, sourceDatabase);
+         AddJoinAlias(nested.FirstTableReference, aliases, sourceDatabase, databaseNames);
+         AddJoinAlias(nested.SecondTableReference, aliases, sourceDatabase, databaseNames);
          return;
      }
      if (reference is JoinParenthesisTableReference parenthesized) {
-         AddJoinAlias(parenthesized.Join, aliases, sourceDatabase);
+         AddJoinAlias(parenthesized.Join, aliases, sourceDatabase, databaseNames);
          return;
      }
      var named = reference as NamedTableReference;
@@ -179,7 +203,7 @@ public sealed class MssqlInstallAstVisitor : TSqlFragmentVisitor {
      var name = named?.SchemaObject;
      bool local = name?.Identifiers.Count == 2 ||
          (name?.Identifiers.Count == 3 && !string.IsNullOrEmpty(name.SchemaIdentifier?.Value) &&
-          string.Equals(name.DatabaseIdentifier?.Value, sourceDatabase, System.StringComparison.OrdinalIgnoreCase));
+          databaseNames.Compare(name.DatabaseIdentifier?.Value, sourceDatabase) == 0);
      aliases[spelling] = !aliases.ContainsKey(spelling) && local ? named : null;
      if (aliased?.Alias == null && name?.SchemaIdentifier != null) {
          string qualified = JoinTableKey(name.SchemaIdentifier.Value, spelling);
@@ -199,11 +223,11 @@ public sealed class MssqlInstallAstVisitor : TSqlFragmentVisitor {
      }
  }
  private static string JoinColumnType(ScalarExpression operand, Dictionary<string, NamedTableReference> aliases,
-                                      Dictionary<string, string> columnTypes, string sourceDatabase, out string reference) {
+                                      Dictionary<string, string> columnTypes, string sourceDatabase, IComparer<string> databaseNames, out string reference) {
      reference = null;
      var parts = (operand as ColumnReferenceExpression)?.MultiPartIdentifier?.Identifiers;
      if (parts == null || parts.Count < 2 || parts.Count > 4) return null;
-     if (parts.Count == 4 && !string.Equals(parts[0].Value, sourceDatabase, System.StringComparison.OrdinalIgnoreCase)) return null;
+     if (parts.Count == 4 && databaseNames.Compare(parts[0].Value, sourceDatabase) != 0) return null;
      int qualifier = parts.Count - 2;
      string tableKey = qualifier > 0 ? JoinTableKey(parts[qualifier - 1].Value, parts[qualifier].Value) : parts[qualifier].Value;
      if (!aliases.TryGetValue(tableKey, out var table) || table == null) return null;
@@ -214,12 +238,12 @@ public sealed class MssqlInstallAstVisitor : TSqlFragmentVisitor {
      string key = ColumnKey(name.SchemaIdentifier.Value, name.BaseIdentifier.Value, column);
      return columnTypes.TryGetValue(key, out var type) ? type : null;
  }
- public static IEnumerable<string> JoinTypeWarnings(QualifiedJoin join, Dictionary<string, string> columnTypes, string sourceDatabase) {
+ public static IEnumerable<string> JoinTypeWarnings(QualifiedJoin join, Dictionary<string, string> columnTypes, string sourceDatabase, IComparer<string> databaseNames) {
      var aliases = new Dictionary<string, NamedTableReference>(System.StringComparer.Ordinal);
-     AddJoinAlias(join, aliases, sourceDatabase);
+     AddJoinAlias(join, aliases, sourceDatabase, databaseNames);
      foreach (var equality in JoinEqualities(join.SearchCondition)) {
-         string left = JoinColumnType(equality.FirstExpression, aliases, columnTypes, sourceDatabase, out var leftColumn);
-         string right = JoinColumnType(equality.SecondExpression, aliases, columnTypes, sourceDatabase, out var rightColumn);
+         string left = JoinColumnType(equality.FirstExpression, aliases, columnTypes, sourceDatabase, databaseNames, out var leftColumn);
+         string right = JoinColumnType(equality.SecondExpression, aliases, columnTypes, sourceDatabase, databaseNames, out var rightColumn);
          if (left != null && right != null && left != right) {
              yield return $"JOIN type mismatch: {leftColumn} ({left}) = {rightColumn} ({right}) at line {equality.StartLine}. SQL Server may convert a column implicitly.";
          }
@@ -323,25 +347,25 @@ function Get-MssqlUnqualifiedModuleName($Ast) {
     }
 }
 
-function Convert-MssqlSelfReferenceText([string]$Sql, $Ast, [int]$Origin, [string]$SourceDatabase) {
+function Convert-MssqlSelfReferenceText([string]$Sql, $Ast, [int]$Origin, [string]$SourceDatabase, $DatabaseNameComparer = [StringComparer]::OrdinalIgnoreCase) {
     $visitor = [MssqlInstallAstVisitor]::new()
     $Ast.Accept($visitor)
     $prefixes = @(
         foreach ($reference in $visitor.Names) {
             $ids = $reference.Identifiers
-            if ($ids.Count -eq 3 -and $ids[0].Value -ieq $SourceDatabase) {
+            if ($ids.Count -eq 3 -and $DatabaseNameComparer.Compare($ids[0].Value, $SourceDatabase) -eq 0) {
                 [pscustomobject]@{First = $ids[0]; Next = if ($ids[1].Value) { $ids[1] }else { $ids[2] } }
             }
         }
         foreach ($target in $visitor.FunctionTargets) {
             $ids = $target.Identifiers
-            if ($ids.Count -eq 2 -and $ids[0].Value -ieq $SourceDatabase) {
+            if ($ids.Count -eq 2 -and $DatabaseNameComparer.Compare($ids[0].Value, $SourceDatabase) -eq 0) {
                 [pscustomobject]@{First = $ids[0]; Next = $ids[1] }
             }
         }
         foreach ($column in $visitor.QualifiedColumns) {
             $ids = $column.Identifiers
-            if ($ids[0].Value -ieq $SourceDatabase -and $ids[1].Value -and $ids[2].Value -and $ids[3].Value) {
+            if ($DatabaseNameComparer.Compare($ids[0].Value, $SourceDatabase) -eq 0 -and $ids[1].Value -and $ids[2].Value -and $ids[3].Value) {
                 [pscustomobject]@{First = $ids[0]; Next = $ids[1] }
             }
         }
@@ -489,17 +513,7 @@ function ConvertTo-MssqlInstallStep([string]$Path, [string]$Phase, [string]$Sche
     }
 }
 
-function Read-MssqlLocalLiteralName($Literal, $Parser, [int]$MaxParts) {
-    if ($Literal -isnot [Microsoft.SqlServer.TransactSql.ScriptDom.StringLiteral]) { return }
-    $value = $Literal.Value.Trim()
-    if (!$value) { return }
-    $errors = $null
-    $name = $Parser.ParseSchemaObjectName([IO.StringReader]::new($value), [ref]$errors)
-    if (!$errors.Count -and $name -and $name.FragmentLength -eq $value.Length -and
-        $name.Identifiers.Count -le $MaxParts -and !($name.Identifiers | Where-Object { !$_.Value })) { $name }
-}
-
-function Get-MssqlSchemaMetadataCall($Statement, $Parser) {
+function Test-MssqlTriggerOrderCall($Statement, $Parser) {
     $spec = $Statement.ExecuteSpecification
     if ($spec.Variable -or $spec.ExecuteContext -or $Statement.Options.Count) { return }
     $entity = $spec.ExecutableEntity
@@ -509,43 +523,28 @@ function Get-MssqlSchemaMetadataCall($Statement, $Parser) {
     $name = $procedure.Name
     if ($spec.LinkedServer -or !$name -or $name.Identifiers.Count -gt 2 -or
         ($name.Identifiers.Count -eq 2 -and $name.SchemaIdentifier.Value -ine 'sys') -or
-        $procedure.FragmentLength -ne $name.FragmentLength) { return }
-    $operation = $name.BaseIdentifier.Value.ToLowerInvariant()
-    $nameParameter = switch ($operation) {
-        'sp_settriggerorder' { '@triggername' }
-        'sp_bindrule' { '@rulename' }
-        'sp_bindefault' { '@defname' }
-        default { return }
-    }
-    $allowed = if ($operation -eq 'sp_settriggerorder') {
-        $nameParameter, '@order', '@stmttype', '@namespace'
-    } else {
-        $nameParameter, '@objname', '@futureonly'
-    }
+        $procedure.FragmentLength -ne $name.FragmentLength -or $name.BaseIdentifier.Value -ine 'sp_settriggerorder') { return }
+
     $arguments = @{}
     foreach ($parameter in $entity.Parameters) {
         if (!$parameter.Variable -or $parameter.IsOutput) { return }
         $key = $parameter.Variable.Name
-        if ($key -notin $allowed -or $arguments.ContainsKey($key)) { return }
+        if ($key -notin '@triggername', '@order', '@stmttype', '@namespace' -or $arguments.ContainsKey($key)) { return }
         $arguments[$key] = $parameter.ParameterValue
     }
-    if ($operation -eq 'sp_settriggerorder') {
-        $trigger = Read-MssqlLocalLiteralName -Literal $arguments[$nameParameter] -Parser $Parser -MaxParts 2
-        if (!$trigger -or ($arguments.ContainsKey('@namespace') -and
-                $arguments['@namespace'] -isnot [Microsoft.SqlServer.TransactSql.ScriptDom.NullLiteral]) -or
-            $arguments['@order'] -isnot [Microsoft.SqlServer.TransactSql.ScriptDom.StringLiteral] -or
-            $arguments['@order'].Value -notin 'First', 'Last', 'None' -or
-            $arguments['@stmttype'] -isnot [Microsoft.SqlServer.TransactSql.ScriptDom.StringLiteral] -or
-            $arguments['@stmttype'].Value -notin 'INSERT', 'UPDATE', 'DELETE') { return }
-        return [pscustomobject]@{Phase = 'triggers'; Trigger = $trigger.BaseIdentifier.Value; Procedure = $name }
-    }
-    if ((Read-MssqlLocalLiteralName -Literal $arguments[$nameParameter] -Parser $Parser -MaxParts 2) -and
-        (Read-MssqlLocalLiteralName -Literal $arguments['@objname'] -Parser $Parser -MaxParts 3) -and
-        (!$arguments.ContainsKey('@futureonly') -or
-        ($arguments['@futureonly'] -is [Microsoft.SqlServer.TransactSql.ScriptDom.StringLiteral] -and
-        $arguments['@futureonly'].Value -ieq 'futureonly'))) {
-        [pscustomobject]@{Phase = 'properties'; Trigger = $null; Procedure = $name }
-    }
+    if ($arguments['@triggername'] -isnot [Microsoft.SqlServer.TransactSql.ScriptDom.StringLiteral] -or
+        ($arguments.ContainsKey('@namespace') -and $arguments['@namespace'] -isnot [Microsoft.SqlServer.TransactSql.ScriptDom.NullLiteral]) -or
+        $arguments['@order'] -isnot [Microsoft.SqlServer.TransactSql.ScriptDom.StringLiteral] -or
+        $arguments['@order'].Value -notin 'First', 'Last', 'None' -or
+        $arguments['@stmttype'] -isnot [Microsoft.SqlServer.TransactSql.ScriptDom.StringLiteral] -or
+        $arguments['@stmttype'].Value -notin 'INSERT', 'UPDATE', 'DELETE') { return }
+
+    $value = $arguments['@triggername'].Value.Trim()
+    if (!$value) { return }
+    $errors = $null
+    $trigger = $Parser.ParseSchemaObjectName([IO.StringReader]::new($value), [ref]$errors)
+    if (!$errors.Count -and $trigger -and $trigger.FragmentLength -eq $value.Length -and
+        $trigger.Identifiers.Count -le 2 -and !($trigger.Identifiers | Where-Object { !$_.Value })) { $true }
 }
 
 function Write-MssqlInstall {
@@ -567,6 +566,11 @@ function Write-MssqlInstall {
     $enc = [Text.UTF8Encoding]::new($false, $true)
     $parser = [Microsoft.SqlServer.TransactSql.ScriptDom.TSql160Parser]::new($true)
     $nodes = [Collections.Generic.List[object]]::new()
+    $databaseNameComparer = if ($DiagnosticContext -and $DiagnosticContext.PSObject.Properties['DatabaseNameComparer']) {
+        $DiagnosticContext.DatabaseNameComparer
+    } else {
+        [StringComparer]::OrdinalIgnoreCase
+    }
     $usesOwnName = $false
     $hasMemoryOptimizedDdl = $false
     foreach ($entry in $SourceObjects) {
@@ -623,8 +627,7 @@ function Write-MssqlInstall {
                         elseif ($kind -eq 'AlterTableConstraintModificationStatement') { 'keys' }
                         elseif ($hasTableTriggers -and $kind -in @('CreateTriggerStatement', 'AlterTableTriggerModificationStatement', 'EnableDisableTriggerStatement')) { 'triggers' }
                         elseif ($kind -eq 'ExecuteStatement') {
-                            $call = Get-MssqlSchemaMetadataCall -Statement $stmt -Parser $parser
-                            if ($call) { $call.Phase } else { 'properties' }
+                            if (Test-MssqlTriggerOrderCall -Statement $stmt -Parser $parser) { 'triggers' } else { 'properties' }
                         } else { 'main' }
                     }) | Sort-Object -Unique)
             # Keep mixed batches intact in the main phase.
@@ -683,12 +686,12 @@ function Write-MssqlInstall {
             $batch.Ast.Accept($visitor)
             Add-MssqlDeclaredName -Names $declaredNames -Statements $batch.Ast.Statements -DefaultSchema $n.Schema -Step $n
             foreach ($warning in (Get-MssqlSqlCollationWarning $batch.Ast)) { $n.Issues.Add($warning) | Out-Null }
-            foreach ($warning in (Get-MssqlPartitionFilegroupWarning $batch.Ast.Statements)) {
+            foreach ($warning in (Get-MssqlFilegroupWarning $batch.Ast.Statements)) {
                 if ($filegroupWarnings.Add($warning)) { $n.Issues.Add($warning) | Out-Null }
             }
         }
         if ($DiagnosticContext) {
-            foreach ($warning in (Get-MssqlJoinTypeWarning -Joins $visitor.Joins -ColumnTypes $DiagnosticContext.ColumnTypes -SourceDatabase $SourceDatabase)) { $n.Issues.Add($warning) | Out-Null }
+            foreach ($warning in (Get-MssqlJoinTypeWarning -Joins $visitor.Joins -ColumnTypes $DiagnosticContext.ColumnTypes -SourceDatabase $SourceDatabase -DatabaseNameComparer $databaseNameComparer)) { $n.Issues.Add($warning) | Out-Null }
         }
         foreach ($remote in $visitor.Remote) { $n.Issues.Add("External prerequisite: $remote.") | Out-Null }
         $refs = [Collections.Generic.List[object]]::new()
@@ -705,7 +708,7 @@ function Write-MssqlInstall {
             $leaf = $parts[-1]
             # Exclude pseudo tables, temporary objects and external references from the local graph.
             if (($parts.Count -eq 1 -and $leaf -in @('inserted', 'deleted')) -or $leaf.StartsWith('#') -or $leaf.StartsWith('@')) { continue }
-            if ($parts.Count -gt 3 -or ($parts.Count -eq 3 -and $parts[0] -ine $SourceDatabase)) {
+            if ($parts.Count -gt 3 -or ($parts.Count -eq 3 -and $databaseNameComparer.Compare($parts[0], $SourceDatabase) -ne 0)) {
                 $n.Issues.Add("External prerequisite: $($parts -join '.').") | Out-Null
                 continue
             }
@@ -713,7 +716,7 @@ function Write-MssqlInstall {
         }
         # Shorten only static references to the source database, never literals.
         foreach ($batch in $n.Batches) {
-            $text = Convert-MssqlSelfReferenceText -Sql $batch.Text -Ast $batch.Ast -Origin $batch.Start -SourceDatabase $SourceDatabase
+            $text = Convert-MssqlSelfReferenceText -Sql $batch.Text -Ast $batch.Ast -Origin $batch.Start -SourceDatabase $SourceDatabase -DatabaseNameComparer $databaseNameComparer
             if ($text -cne $batch.Text) {
                 if ($n.Phase -eq 'main') { $n.Unchanged = $false }
             }
