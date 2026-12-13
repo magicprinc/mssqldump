@@ -165,13 +165,14 @@ function Get-MssqlDiagnosticContext($Connection, $DatabaseNameComparer) {
         Collation            = ''
         ColumnTypes          = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
         DatabaseNameComparer = $DatabaseNameComparer
+        MissingDefaultSchema = $false
         Notice               = ''
     }
     $command = $Connection.CreateCommand()
     try {
         $command.CommandTimeout = 15
         $command.CommandText = @'
-SELECT CONVERT(nvarchar(128), DATABASEPROPERTYEX(DB_NAME(), 'Collation'));
+SELECT CONVERT(nvarchar(128), DATABASEPROPERTYEX(DB_NAME(), 'Collation')), SCHEMA_NAME();
 SELECT s.name, t.name, c.name, TYPE_NAME(c.system_type_id), c.precision, c.scale
 FROM sys.tables AS t
 JOIN sys.schemas AS s ON s.schema_id = t.schema_id
@@ -180,7 +181,10 @@ WHERE t.is_ms_shipped = 0 AND t.is_external = 0;
 '@
         $reader = $command.ExecuteReader()
         try {
-            if ($reader.Read() -and !$reader.IsDBNull(0)) { $context.Collation = $reader.GetString(0) }
+            if ($reader.Read()) {
+                if (!$reader.IsDBNull(0)) { $context.Collation = $reader.GetString(0) }
+                $context.MissingDefaultSchema = $reader.IsDBNull(1)
+            }
             $null = $reader.NextResult()
             while ($reader.Read()) {
                 if ($reader.IsDBNull(3)) { continue }
@@ -205,23 +209,41 @@ function Test-MssqlSecurityPolicySupport($Database) {
         $Database.DatabaseEngineType, $Database.DatabaseEngineEdition)
 }
 
-function Get-MssqlSourceOrder($Database, $Objects, $Groups) {
-    $transfer = [Microsoft.SqlServer.Management.Smo.Transfer]::new($Database)
-    $transfer.CopyAllObjects = $false
-    $transfer.CopySchema = $true
-    $transfer.CopyData = $false
-    $transfer.Options.WithDependencies = $false
-    foreach ($group in $Groups.Values) {
-        foreach ($collection in $group) {
-            $property = if ($collection -eq 'Triggers') { 'CopyAllDatabaseTriggers' } else { 'CopyAll' + $collection }
-            $transfer.$property = $true
+function Get-MssqlSourceOrder($Database, $Objects, $Groups, [bool]$MissingDefaultSchema) {
+    $urns = if ($MissingDefaultSchema) {
+        # Transfer creates dummy objects that need a default schema. Script existing URNs to get SMO's order.
+        $scripter = [Microsoft.SqlServer.Management.Smo.Scripter]::new($Database.Parent)
+        $scripter.Options.ScriptSchema = $true
+        $scripter.Options.ScriptData = $false
+        $scripter.Options.WithDependencies = $false
+        $order = [Collections.Generic.List[Microsoft.SqlServer.Management.Sdk.Sfc.Urn]]::new()
+        [Microsoft.SqlServer.Management.Smo.ProgressReportEventHandler]$trackOrder = {
+            $order.Add($args[1].Current)
+        }.GetNewClosure()
+        $scripter.add_ScriptingProgress($trackOrder)
+        try {
+            $scripter.EnumScriptWithList([Microsoft.SqlServer.Management.Sdk.Sfc.Urn[]]$Objects.Urn) | Out-Null
+        } finally { $scripter.remove_ScriptingProgress($trackOrder) }
+        $order
+    } else {
+        $transfer = [Microsoft.SqlServer.Management.Smo.Transfer]::new($Database)
+        $transfer.CopyAllObjects = $false
+        $transfer.CopySchema = $true
+        $transfer.CopyData = $false
+        $transfer.Options.WithDependencies = $false
+        foreach ($group in $Groups.Values) {
+            foreach ($collection in $group) {
+                $property = if ($collection -eq 'Triggers') { 'CopyAllDatabaseTriggers' } else { 'CopyAll' + $collection }
+                $transfer.$property = $true
+            }
         }
+        $transfer.EnumObjects($true)
     }
     $byUrn = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
     foreach ($object in $Objects) {
         $byUrn.Add($object.Urn.Value, $object)
     }
-    foreach ($urn in $transfer.EnumObjects($true)) {
+    foreach ($urn in $urns) {
         if ($byUrn.ContainsKey($urn.Value)) {
             $byUrn[$urn.Value]
             $null = $byUrn.Remove($urn.Value)

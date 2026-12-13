@@ -45,6 +45,22 @@ In a POSIX shell, run
 
 For a database list or a PowerShell credential object, call `Export-MssqlDump.ps1` from PowerShell. Both launchers accept `-AllDatabases`.
 
+### Use another Windows account
+
+If SQL Server expects a different Windows account, start PowerShell with that account for network access. Windows prompts for the password.
+
+```powershell
+runas.exe /netonly /user:CONTOSO\alice pwsh.exe
+```
+
+In the new PowerShell window, open the project folder and run
+
+```powershell
+.\bin\mssqldump.cmd -Server sql.example.com -Database Orders
+```
+
+Omit credentials on the export command. A profile set to `windows` also uses the Windows credentials of that session. Windows negotiates Kerberos or NTLM with the server.
+
 ### Export several databases
 
 ```powershell

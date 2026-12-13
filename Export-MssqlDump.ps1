@@ -264,7 +264,7 @@ function Invoke-MssqlDatabaseExport {
         if (!$counts['fulltext']) { $counts.Remove('fulltext') }
         if (!$counts['securitypolicy']) { $counts.Remove('securitypolicy') }
         $diagnosticContext = Get-MssqlDiagnosticContext -Connection $c -DatabaseNameComparer ($db.Parent.GetStringComparer())
-        $objects = @(Get-MssqlSourceOrder -Database $db -Objects $objects -Groups $groups)
+        $objects = @(Get-MssqlSourceOrder -Database $db -Objects $objects -Groups $groups -MissingDefaultSchema $diagnosticContext.MissingDefaultSchema)
         for ($i = 0; $i -lt $objects.Count; $i++) {
             $objects[$i].Rank = $i
         }

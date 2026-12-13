@@ -292,6 +292,47 @@ function Test-E2EBatchExport($ExportArgs) {
             Invoke-E2ESql -Database master -Query "ALTER DATABASE [$beta] SET ONLINE;" | Out-Null
         }
     }
+    $session = Open-MssqlSchemaConnection @ExportArgs -Database $alpha -ApplicationName 'Default schema E2E'
+    try {
+        $command = $session.Connection.CreateCommand()
+        try {
+            $command.CommandText = @"
+EXEC(N'CREATE SCHEMA Ordering;');
+EXEC(N'CREATE VIEW Ordering.BatchFixtureView AS SELECT Id FROM dbo.BatchFixture;');
+CREATE TABLE Ordering.ATemporal (
+    Id int NOT NULL PRIMARY KEY,
+    ValidFrom datetime2 GENERATED ALWAYS AS ROW START NOT NULL,
+    ValidTo datetime2 GENERATED ALWAYS AS ROW END NOT NULL,
+    PERIOD FOR SYSTEM_TIME (ValidFrom, ValidTo)
+);
+CREATE TABLE Ordering.ZHistory (Id int NOT NULL, ValidFrom datetime2 NOT NULL, ValidTo datetime2 NOT NULL);
+ALTER TABLE Ordering.ATemporal SET (SYSTEM_VERSIONING = ON (HISTORY_TABLE = Ordering.ZHistory));
+CREATE USER [MetadataOnly] WITHOUT LOGIN WITH DEFAULT_SCHEMA=[UndefinedSchema];
+GRANT VIEW DEFINITION TO [MetadataOnly];
+GRANT SELECT ON sys.sql_expression_dependencies TO [MetadataOnly];
+EXECUTE AS USER = 'MetadataOnly';
+"@
+            $null = $command.ExecuteNonQuery()
+            $context = Get-MssqlDiagnosticContext -Connection $session.Connection -DatabaseNameComparer ([StringComparer]::Ordinal)
+            Assert-E2EEqual -Expected $true -Actual $context.MissingDefaultSchema -Context 'Default schema missing for metadata-only user'
+            $db = $session.Database
+            $objects = @(
+                [pscustomobject]@{ Urn = $db.Views['BatchFixtureView', 'Ordering'].Urn; Name = 'BatchFixtureView' }
+                [pscustomobject]@{ Urn = $db.Schemas['Ordering'].Urn; Name = 'Ordering' }
+                [pscustomobject]@{ Urn = $db.Tables['BatchFixture', 'dbo'].Urn; Name = 'BatchFixture' }
+                [pscustomobject]@{ Urn = $db.Tables['ATemporal', 'Ordering'].Urn; Name = 'ATemporal' }
+                [pscustomobject]@{ Urn = $db.Tables['ZHistory', 'Ordering'].Urn; Name = 'ZHistory' }
+            )
+            $ordered = @(Get-MssqlSourceOrder -Database $db -Objects $objects -Groups @{view = @('Views'); table = @('Tables'); schema = @('Schemas') } -MissingDefaultSchema $context.MissingDefaultSchema)
+            $names = [string[]]$ordered.Name
+            Assert-E2EEqual -Expected 'Ordering,BatchFixture,BatchFixtureView' -Actual (($names | Where-Object { $_ -notin 'ZHistory', 'ATemporal' }) -join ',') -Context 'Dependency order without a default schema'
+            Assert-E2EEqual -Expected 'ZHistory,ATemporal' -Actual (($names | Where-Object { $_ -in 'ZHistory', 'ATemporal' }) -join ',') -Context 'History table before temporal table'
+        } finally { $command.Dispose() }
+    } finally {
+        $session.Connection.Dispose()
+        if ($session.Secret) { $session.Secret.Dispose() }
+    }
+
     Write-Output 'Batch export passed: canonical names, order, duplicate requests and failure isolation.'
 }
 
