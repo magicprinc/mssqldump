@@ -17,11 +17,11 @@ $connection = @{
     TrustServerCertificate = $true
     AbortOnError = $true
 }
-Invoke-Sqlcmd @connection -Database master -InputFile ./tests/ProvisionFixture.sql -Variable "SourceDatabase=$database"
-Invoke-Sqlcmd @connection -Database $database -InputFile ./tests/Fixture.sql -Variable @("SourceDatabase=$database", 'FullTextEnabled=0')
-./Export-MssqlDump.ps1 -Server $server -Credential $credential -Database $database -OutputDirectory /tmp/mssqldump-fixture -TrustServerCertificate
+Invoke-Sqlcmd @connection -Database master -InputFile ./pwsh/tests/ProvisionFixture.sql -Variable "SourceDatabase=$database"
+Invoke-Sqlcmd @connection -Database $database -InputFile ./pwsh/tests/Fixture.sql -Variable @("SourceDatabase=$database", 'FullTextEnabled=0')
+./pwsh/Export-MssqlDump.ps1 -Server $server -Credential $credential -Database $database -OutputDirectory /tmp/mssqldump-fixture -TrustServerCertificate
 ```
 
 Compare the `.sql` files in `/tmp/mssqldump-fixture` with `ExpectedExport/`. Separated foreign keys, triggers, properties, and rights sit beside their parent file. The export also writes a diagnostic report containing the source database name.
 
-For the full check, run `./build.ps1`, then `./build.ps1 -Integration -Server $server -Credential $credential -TrustServerCertificate` on this profile. The integration run compares every SQL path and byte and tests both installers. It reports file differences and leaves the reference untouched. For an intentional change, review the new export and update the reference with the changed SQL files.
+For the full check, run `./pwsh/build.ps1`, then `./pwsh/build.ps1 -Integration -Server $server -Credential $credential -TrustServerCertificate` on this profile. The integration run compares every SQL path and byte and tests both installers. It reports file differences and leaves the reference untouched. For an intentional change, review the new export and update the reference with the changed SQL files.

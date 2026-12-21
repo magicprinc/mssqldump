@@ -1,5 +1,8 @@
-/tests/Fixture.sql text eol=lf
-/tests/ProvisionFixture.sql text eol=lf
-/tests/ExpectedExport/**/*.sql -text
-/bin/mssqldump.cmd text eol=crlf
-/bin/mssqldump text eol=lf
+/pwsh/tests/Fixture.sql text eol=lf
+/pwsh/tests/ProvisionFixture.sql text eol=lf
+/pwsh/tests/ExpectedExport/**/*.sql -text
+/pwsh/bin/mssqldump.cmd text eol=crlf
+/pwsh/bin/mssqldump text eol=lf
+/pwsh/**/*.ps1 text eol=lf
+/py/bin/mssqldump text eol=lf
+/py/bin/mssqldump.cmd text eol=crlf

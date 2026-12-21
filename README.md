@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/magicprinc/mssqldump/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/magicprinc/mssqldump/actions/workflows/ci.yml)
 [![PowerShell](https://img.shields.io/badge/PowerShell-7.3%2B-5391FE?logo=powershell)](https://github.com/PowerShell/PowerShell)
-[![PowerShell lint](https://img.shields.io/badge/PowerShell%20lint-PSScriptAnalyzer-5391FE)](build.ps1)
+[![PowerShell lint](https://img.shields.io/badge/PowerShell%20lint-PSScriptAnalyzer-5391FE)](pwsh/build.ps1)
 [![Secret scan](https://img.shields.io/badge/Secret%20scan-Gitleaks-5C466F)](.github/workflows/ci.yml)
 [![actionlint](https://github.com/magicprinc/mssqldump/actions/workflows/actionlint.yml/badge.svg?branch=main)](https://github.com/magicprinc/mssqldump/actions/workflows/actionlint.yml)
 [![zizmor](https://github.com/magicprinc/mssqldump/actions/workflows/zizmor.yml/badge.svg?branch=main)](https://github.com/magicprinc/mssqldump/actions/workflows/zizmor.yml)
@@ -25,27 +25,27 @@ Use a read-only login. In each source database, map it to a user with `CONNECT`,
 
 ```powershell
 $login = Get-Credential
-./Export-MssqlDump.ps1 -Server 'sql.example.com' -Database 'Orders' `
+./pwsh/Export-MssqlDump.ps1 -Server 'sql.example.com' -Database 'Orders' `
     -Credential $login -OutputDirectory './Orders-schema'
 ```
 
-On Windows, omit `-Credential` to connect with your Windows account. Use `-LocalWindowsAuth` for the default local SQL Server instance. The default output is `./mssqldump/<Database>`. Run `Get-Command ./Export-MssqlDump.ps1 -Syntax` to see valid parameter sets.
+On Windows, omit `-Credential` to connect with your Windows account. Use `-LocalWindowsAuth` for the default local SQL Server instance. The default output is `./mssqldump/<Database>`. Run `Get-Command ./pwsh/Export-MssqlDump.ps1 -Syntax` to see valid parameter sets.
 
 The launcher examples below use a clone of this repository. Both require PowerShell 7.3 or later on PATH. Run either launcher without arguments to see help.
 
 In Windows Command Prompt, run
 
 ```bat
-bin\mssqldump.cmd -Profile Orders -OutputDirectory "Orders schema"
+pwsh\bin\mssqldump.cmd -Profile Orders -OutputDirectory "Orders schema"
 ```
 
 In a POSIX shell, run
 
 ```sh
-./bin/mssqldump -Profile Orders -OutputDirectory "Orders schema"
+./pwsh/bin/mssqldump -Profile Orders -OutputDirectory "Orders schema"
 ```
 
-For a database list or a PowerShell credential object, call `Export-MssqlDump.ps1` from PowerShell. Both launchers accept `-AllDatabases`.
+For a database list or a PowerShell credential object, call `pwsh/Export-MssqlDump.ps1` from PowerShell. Both launchers accept `-AllDatabases`.
 
 ### Use another Windows account
 
@@ -58,7 +58,7 @@ runas.exe /netonly /user:CONTOSO\alice pwsh.exe
 In the new PowerShell window, open the project folder and run
 
 ```powershell
-.\bin\mssqldump.cmd -Server sql.example.com -Database Orders
+.\pwsh\bin\mssqldump.cmd -Server sql.example.com -Database Orders
 ```
 
 Omit credentials on the export command. A profile set to `windows` also uses the Windows credentials of that session. Windows negotiates Kerberos or NTLM with the server.
@@ -66,8 +66,8 @@ Omit credentials on the export command. A profile set to `windows` also uses the
 ### Export several databases
 
 ```powershell
-./Export-MssqlDump.ps1 -Profile Test -Database Orders,Billing -OutputDirectory './test-schemas'
-./Export-MssqlDump.ps1 -Profile Test -AllDatabases -OutputDirectory './all-test-schemas'
+./pwsh/Export-MssqlDump.ps1 -Profile Test -Database Orders,Billing -OutputDirectory './test-schemas'
+./pwsh/Export-MssqlDump.ps1 -Profile Test -AllDatabases -OutputDirectory './all-test-schemas'
 ```
 
 Batch exports run in alphabetical order and create one folder per database using its exact SQL Server name. `-AllDatabases` selects visible user databases and excludes `master`, `model`, `msdb`, and `tempdb`. Both batch modes connect to `master`. The login must be able to connect there and see the requested databases. If an export fails, the remaining databases are still attempted and the batch reports failure. Existing packages are never overwritten.
@@ -89,9 +89,9 @@ Service Broker queues and services are outside the current export.
 Run the wizard from the project folder. It checks the connection and schema access before saving. Add `-WhatIf` to run the check without saving.
 
 ```powershell
-./New-MssqlDumpProfile.ps1
-./Export-MssqlDump.ps1 -Profile Orders
-./Write-MssqlInstallFromDatabase.ps1 -Profile Orders -OutputDirectory './Orders-install'
+./pwsh/New-MssqlDumpProfile.ps1
+./pwsh/Export-MssqlDump.ps1 -Profile Orders
+./pwsh/Write-MssqlInstallFromDatabase.ps1 -Profile Orders -OutputDirectory './Orders-install'
 ```
 
 Choose `windows` to use your current Windows identity. Enter `lpc:.` for the default local SQL Server instance. For SQL logins, install and register a local SecretStore first. Reuse an existing registration if you have one.
@@ -130,22 +130,22 @@ Reports flag legacy collations and suggest a newer collation where a known candi
 
 Pass the server, database, and a dedicated output folder explicitly. Supply a `PSCredential` from your environment's secret store, or use Windows authentication. Review the SQL diff and `Install.warnings.txt` before applying the package. Run installation as a separate step against a fresh database.
 
-- Use `Export-MssqlDump.ps1` for a Git-friendly export with an installer.
-- Use `Write-MssqlInstallFromDatabase.ps1` to assemble an installer directly from a source database. It writes `Install.dependencies.txt` alongside the package.
+- Use `pwsh/Export-MssqlDump.ps1` for a Git-friendly export with an installer.
+- Use `pwsh/Write-MssqlInstallFromDatabase.ps1` to assemble an installer directly from a source database. It writes `Install.dependencies.txt` alongside the package.
 
 ## Check the project
 
 Put [Gitleaks](https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1) on `PATH`. Use the build script to install the test modules and run the checks.
 
 ```powershell
-./build.ps1 -InstallDependencies
+./pwsh/build.ps1 -InstallDependencies
 ```
 
-This runs static checks and Pester unit tests. GitHub Actions also runs a round trip with the [synthetic schema](tests/Fixture.sql) on SQL Server Developer. It checks both installers against the source catalog and compares both re-exports with the original SQL files. The test instance needs In-Memory OLTP, and the fixture exercises Full-Text when it is installed. To run the same round trip against a disposable test instance, use `./build.ps1 -Integration -Server <server>` and give it the credentials of that instance if needed.
+This runs static checks and Pester unit tests. GitHub Actions also runs a round trip with the [synthetic schema](pwsh/tests/Fixture.sql) on SQL Server Developer. It checks both installers against the source catalog and compares both re-exports with the original SQL files. The test instance needs In-Memory OLTP, and the fixture exercises Full-Text when it is installed. To run the same round trip against a disposable test instance, use `./pwsh/build.ps1 -Integration -Server <server>` and give it the credentials of that instance if needed.
 
-CI also compares the first export byte for byte with the [reference SQL files](tests/ExpectedExport). See [how to reproduce the reference](tests/README.md).
+CI also compares the first export byte for byte with the [reference SQL files](pwsh/tests/ExpectedExport). See [how to reproduce the reference](pwsh/tests/README.md).
 
-The separate profile round trip is in tests/Invoke-ProfileE2E.ps1. Run it in a fresh disposable Linux PowerShell container sharing the network of a disposable SQL Server container. Pass the test server password through MSSQL_SA_PASSWORD and remove both containers afterwards.
+The separate profile round trip is in pwsh/tests/Invoke-ProfileE2E.ps1. Run it in a fresh disposable Linux PowerShell container sharing the network of a disposable SQL Server container. Pass the test server password through MSSQL_SA_PASSWORD and remove both containers afterwards.
 
 ## Friends of the project
 

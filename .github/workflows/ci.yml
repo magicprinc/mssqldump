@@ -31,13 +31,13 @@ jobs:
 
       - name: Static checks and unit tests
         shell: pwsh
-        run: ./build.ps1 -InstallDependencies -Coverage
+        run: ./pwsh/build.ps1 -InstallDependencies -Coverage
 
       - name: Save coverage report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage
-          path: coverage.xml
+          path: pwsh/coverage.xml
           if-no-files-found: error
 
       - name: SQL Server round trip
@@ -67,9 +67,55 @@ jobs:
                   }
               }
 
-              ./build.ps1 -Integration -Server $server -Credential $credential -TrustServerCertificate
+              ./pwsh/build.ps1 -Integration -Server $server -Credential $credential -TrustServerCertificate
           }
           finally {
               if ($container) { docker rm --force $container }
               Remove-Item Env:MSSQL_SA_PASSWORD
           }
+
+  python:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Install SqlServer module for .NET assemblies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Install-Module -Name SqlServer -RequiredVersion 22.4.5.1 -Repository PSGallery -Scope CurrentUser -Force
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pythonnet pytest ruff mypy
+
+      - name: Python checks and unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = Join-Path $HOME 'Documents/PowerShell/Modules/SqlServer/22.4.5.1/SqlServer.psd1'
+          if (!(Test-Path -LiteralPath $manifest)) { throw 'SqlServer module manifest not found.' }
+          $env:MSSQLDUMP_MODULE_PATH = $manifest
+          Set-Location py
+          python -m compileall -q mssqldump
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pytest -q
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m ruff check .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m ruff format --check .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m mypy mssqldump
+          exit $LASTEXITCODE
