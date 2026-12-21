@@ -11,6 +11,8 @@
 
 **Turn a SQL Server schema into SQL you can review in Git.** Export one UTF-8 file per object, see what changed, and recreate the schema in an empty database with the generated `Install.sql`. Run it from PowerShell without SSMS. Dumps contain schema definitions only.
 
+A Python port with the same command-line and file-output contract lives in [`py/`](py/README.md).
+
 ## Export a schema
 
 Download the source ZIP from the [latest release](https://github.com/magicprinc/mssqldump/releases/latest) and extract it, or clone this repository. Open PowerShell 7.3 or later in that folder and install Microsoft's SqlServer module.

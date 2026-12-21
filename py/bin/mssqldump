@@ -1,0 +1,6 @@
+#!/bin/sh
+# Copyright © 2026 Andrej Fink (magicprinc)
+if [ "$#" -eq 0 ]; then
+    set -- --help
+fi
+exec python3 "$(dirname "$0")/../mssqldump" "$@"

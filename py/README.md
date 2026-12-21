@@ -1,0 +1,93 @@
+# mssqldump (Python)
+
+Python port of the PowerShell schema exporter. It uses the same Microsoft .NET
+assemblies (SMO, Microsoft.Data.SqlClient, ScriptDom from the SqlServer module
+22.4.5.1) through `pythonnet`/CoreCLR, so no additional SQL parser or driver is
+needed.
+
+## Requirements
+
+- Python 3.11+ with `pythonnet>=3.0` (tested with Python 3.14 and pythonnet 3.2.1).
+- A .NET runtime supported by `pythonnet`/CoreCLR (the installed .NET runtime is used).
+- Microsoft SqlServer module **22.4.5.1** assemblies on disk. The module is found
+  through `PSModulePath`/standard PowerShell module directories, or pass
+  `--module-path` / `-ModulePath`:
+
+```powershell
+python py/mssqldump --help
+python py/mssqldump export -Server 'sql.example.com' -Database 'Orders' `
+    -OutputDirectory './Orders-schema' `
+    -ModulePath 'C:\UTIL\mssql\SqlServer\22.4.5.1\SqlServer.psd1'
+```
+
+No Microsoft binaries are stored in this repository. The module version check
+matches the PowerShell exporter: `SqlServer 22.4.5.1`.
+
+## Commands
+
+```powershell
+# Export one database, a list of databases, or all visible user databases
+python py/mssqldump export -Server 'sql.example.com' -Database 'Orders' `
+    -OutputDirectory './Orders-schema'
+python py/mssqldump export -Profile Test -Database Orders,Billing `
+    -OutputDirectory './test-schemas'
+python py/mssqldump export -Profile Test -AllDatabases `
+    -OutputDirectory './all-test-schemas'
+
+# Build Install.sql directly from a live database (Install.dependencies.txt)
+python py/mssqldump install-from-database -Profile Orders `
+    -OutputDirectory './Orders-install'
+
+# Save a verified named profile (interactive)
+python py/mssqldump new-profile
+```
+
+The Python-style long options (`--server`, `--database`, `--output-directory`,
+`--profile`, `--security`, `--trust-server-certificate`, `--all-databases`,
+`--local-windows-auth`, `--module-path`, `--what-if`) are also accepted. The
+launchers mirror the PowerShell ones and default to `export`:
+
+```bat
+py\bin\mssqldump.cmd -Profile Orders -OutputDirectory "Orders schema"
+```
+
+`--security Roles|Full|None`, Windows authentication (`-LocalWindowsAuth` or a
+`windows` profile), SQL authentication, and the `credentials.json` profile
+format are supported. Legacy `type: mssql` JSON entries and current
+`auth: windows`/`auth: sql` entries are read from
+`$HOME/.config/fink/mssqldump/credentials.json`. SQL secrets for current
+profiles live in Microsoft.PowerShell.SecretStore; reading/writing them calls
+the installed PowerShell SecretManagement modules through `pwsh` and never
+prints the secret. Without those modules, legacy JSON entries and Windows
+profiles work without PowerShell modules.
+
+## Compatibility
+
+Output layout, filenames, `Install.sql`, object SQL, and the warnings/dependency
+report match `pwsh/Export-MssqlDump.ps1` and
+`pwsh/Write-MssqlInstallFromDatabase.ps1` for the same database and SqlServer
+module version. On Windows, SMO object scripts use CRLF; on Linux they use LF,
+just like the PowerShell version on the same platform. Generated `Install.sql`
+and batch separators always use LF. The reference export in
+`pwsh/tests/ExpectedExport` was produced on Linux; on Windows the SQL content
+matches after normalizing SMO's platform line endings, while a Python-vs-PowerShell
+run on the same Windows SQL Server matches byte-for-byte for all files.
+
+Service Broker queues/services are not exported, matching the PowerShell
+version. Memory-optimized schemas require a prepared `MEMORY_OPTIMIZED_DATA`
+filegroup in the target database; external prerequisites and warnings are listed
+in the report.
+
+## Check
+
+```powershell
+cd py
+$env:MSSQLDUMP_MODULE_PATH = 'C:\UTIL\mssql\SqlServer\22.4.5.1\SqlServer.psd1'
+python -m pytest -q
+python -m ruff check .
+python -m ruff format --check .
+python -m mypy mssqldump
+```
+
+The unit tests need the SqlServer module assemblies for ScriptDom; no live SQL
+Server is required. Integration/parity checks use a disposable SQL Server.

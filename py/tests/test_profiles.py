@@ -1,0 +1,265 @@
+"""Tests for named SQL Server connection profiles."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from mssqldump import profiles
+from mssqldump.errors import MssqlDumpError
+
+
+@pytest.fixture
+def profile_file(tmp_path: Path) -> Path:
+    return tmp_path / f"credentials-{os.urandom(8).hex()}.json"
+
+
+@pytest.mark.parametrize("port", ["14330", '"14330"'])
+def test_reads_legacy_sql_profile(profile_file: Path, port: str) -> None:
+    fixture = (
+        '{"old":{"type":"mssql","host":"sql.example.com","port":'
+        + port
+        + ',"user":"fixture-login","password":"2000-01-02T03:04:05Z","encrypt":"no"}}'
+    )
+    profile_file.write_text(fixture, encoding="utf-8")
+    resolved = profiles.resolve_profile(profile_file, "old", "Fixture")
+    assert resolved.server == "tcp:sql.example.com,14330"
+    assert resolved.database == "Fixture"
+    assert resolved.username == "fixture-login"
+    assert resolved.password == "2000-01-02T03:04:05Z"
+    assert resolved.local_windows_auth is False
+    with pytest.raises(MssqlDumpError, match="valid database name"):
+        profiles.resolve_profile(profile_file, "old")
+    assert profile_file.read_text(encoding="utf-8") == fixture
+
+
+def test_uses_database_from_windows_profile_and_allows_override(profile_file: Path) -> None:
+    profile_file.write_text(
+        '{"local":{"server":"lpc:.","database":"Fixture","auth":"windows"}}',
+        encoding="utf-8",
+    )
+    resolved = profiles.resolve_profile(profile_file, "local")
+    assert resolved.database == "Fixture"
+    assert resolved.local_windows_auth is True
+    assert resolved.username is None
+    assert profiles.resolve_profile(profile_file, "local", "Replacement").database == "Replacement"
+
+
+def test_keeps_spaces_in_database_names(profile_file: Path) -> None:
+    profile_file.write_text(
+        '{"local":{"server":"lpc:.","database":"Orders Archive","auth":"windows"}}',
+        encoding="utf-8",
+    )
+    assert profiles.resolve_profile(profile_file, "local").database == "Orders Archive"
+    assert (
+        profiles.resolve_profile(profile_file, "local", "Orders History").database
+        == "Orders History"
+    )
+
+
+def test_rejects_foreign_vault_reference_and_mixed_profile_before_vault(
+    profile_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("Unexpected vault access.")
+
+    monkeypatch.setattr(profiles, "assert_profile_vault", unexpected)
+    fixture = (
+        '{"foreign":{"server":"db.example.com","database":"Fixture","auth":"sql",'
+        '"vault":"Local","secret":"unrelated"},'
+        '"mixed":{"type":"mssql","auth":"sql"}}'
+    )
+    profile_file.write_text(fixture, encoding="utf-8")
+    with pytest.raises(MssqlDumpError, match="credential reference"):
+        profiles.resolve_profile(profile_file, "foreign")
+    with pytest.raises(MssqlDumpError, match="mixes legacy"):
+        profiles.resolve_profile(profile_file, "mixed", "Fixture")
+
+
+def test_add_profile_preserves_values_types_and_refuses_duplicates(
+    profile_file: Path,
+) -> None:
+    fixture = (
+        '{"other":{"type":"postgres","settings":{"more":{"nested":'
+        '{"date":"2000-01-02T03:04:05Z","flag":true}}}}}'
+    )
+    profile_file.write_text(fixture, encoding="utf-8")
+    entry = {"server": "lpc:.", "database": "Fixture", "auth": "windows"}
+    profiles.add_profile(profile_file, "local", entry)
+    saved = profile_file.read_text(encoding="utf-8")
+    parsed = json.loads(saved)
+    assert json.dumps(parsed["other"], separators=(",", ":")) == json.dumps(
+        json.loads(fixture)["other"],
+        separators=(",", ":"),
+    )
+    assert parsed["local"]["server"] == "lpc:."
+    with pytest.raises(MssqlDumpError, match="already exists"):
+        profiles.add_profile(profile_file, "LOCAL", {})
+    assert profile_file.read_text(encoding="utf-8") == saved
+    assert not list(profile_file.parent.glob(".credentials-*.tmp"))
+
+
+def test_preserves_malformed_input_and_uses_fixed_error(profile_file: Path) -> None:
+    fixture = '[{"marker":"private-value"}]'
+    profile_file.write_text(fixture, encoding="utf-8")
+    with pytest.raises(MssqlDumpError, match=r"Cannot read credentials\.json"):
+        profiles.resolve_profile(profile_file, "missing")
+    assert profile_file.read_text(encoding="utf-8") == fixture
+
+
+def test_rejects_duplicate_json_keys_without_echoing_them(profile_file: Path) -> None:
+    fixture = (
+        '{"ambiguous":{"json-sentinel":1,"json-sentinel":2,"server":"lpc:.",'
+        '"database":"Fixture","auth":"windows"}}'
+    )
+    profile_file.write_text(fixture, encoding="utf-8")
+    with pytest.raises(MssqlDumpError, match="MSSQL profile not found or invalid") as error:
+        profiles.resolve_profile(profile_file, "ambiguous")
+    assert "json-sentinel" not in str(error.value)
+
+
+def test_rejects_credential_reference_with_trailing_line_break(
+    profile_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("Unexpected vault access.")
+
+    monkeypatch.setattr(profiles, "assert_profile_vault", unexpected)
+    fixture = (
+        '{"bad":{"server":"sql.example.com","database":"Fixture","auth":"sql",'
+        '"vault":"Local","secret":"mssqldump-profile-0123456789abcdef0123456789abcdef\\n"}}'
+    )
+    profile_file.write_text(fixture, encoding="utf-8")
+    with pytest.raises(MssqlDumpError, match="credential reference"):
+        profiles.resolve_profile(profile_file, "bad")
+
+
+def test_supports_sql_profile_with_secret_store(
+    profile_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        profiles, "assert_profile_vault", lambda name: calls.append(("vault", name))
+    )
+    monkeypatch.setattr(
+        profiles,
+        "get_secret_credential",
+        lambda secret, vault: ("fixture-login", "fixture-password"),
+    )
+    fixture = (
+        '{"remote":{"server":"tcp:sql.example.com,1433","database":"Orders","auth":"sql",'
+        '"vault":"LocalVault","secret":"mssqldump-profile-0123456789abcdef0123456789abcdef"}}'
+    )
+    profile_file.write_text(fixture, encoding="utf-8")
+    resolved = profiles.resolve_profile(profile_file, "remote")
+    assert resolved.username == "fixture-login"
+    assert resolved.password == "fixture-password"
+    assert resolved.database == "Orders"
+    assert calls == [("vault", "LocalVault")]
+
+
+@pytest.mark.parametrize("return_code", [0, 2])
+def test_assert_profile_vault_checks_exact_registered_vault(
+    monkeypatch: pytest.MonkeyPatch,
+    return_code: int,
+) -> None:
+    monkeypatch.setattr(
+        profiles,
+        "_run_pwsh",
+        lambda script, env: subprocess.CompletedProcess([], return_code, "", ""),
+    )
+    if return_code == 0:
+        profiles.assert_profile_vault("Local")
+    else:
+        with pytest.raises(MssqlDumpError, match="exact vault name"):
+            profiles.assert_profile_vault("Local*")
+
+
+def test_accepts_json_comments_and_trailing_commas(profile_file: Path) -> None:
+    profile_file.write_text(
+        """
+        {
+          // comment
+          "local": {
+            "server": "lpc:.",
+            "database": "Fixture",
+            "auth": "windows", /* trailing comma */
+          },
+        }
+        """,
+        encoding="utf-8",
+    )
+    assert profiles.resolve_profile(profile_file, "local").database == "Fixture"
+
+
+WORKER = r"""
+import sys, time
+from pathlib import Path
+from mssqldump.profiles import add_profile
+
+profile_file, name, ready, gate = sys.argv[1:5]
+Path(ready).write_text("", encoding="utf-8")
+deadline = time.monotonic() + 15
+while not Path(gate).exists():
+    if time.monotonic() >= deadline:
+        raise SystemExit("gate timeout")
+    time.sleep(0.02)
+try:
+    add_profile(Path(profile_file), name, {})
+    print("saved")
+except Exception as error:
+    if str(error) == "A profile with this name already exists.":
+        print("duplicate")
+    else:
+        print("error:" + str(error))
+"""
+
+
+@pytest.mark.parametrize(
+    ("second_name", "count"),
+    [("second", 2), ("FIRST", 1)],
+)
+def test_coordinates_concurrent_profile_additions(
+    profile_file: Path,
+    tmp_path: Path,
+    second_name: str,
+    count: int,
+) -> None:
+    py_root = Path(__file__).resolve().parents[1]
+    env = {**os.environ, "PYTHONPATH": str(py_root)}
+    gate = tmp_path / "gate"
+    process_args = []
+    for index, name in enumerate(("first", second_name), start=1):
+        ready = tmp_path / f"ready-{index}"
+        process = subprocess.Popen(
+            [sys.executable, "-c", WORKER, str(profile_file), name, str(ready), str(gate)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            text=True,
+        )
+        process_args.append((process, ready))
+    deadline = time.monotonic() + 15
+    while not all(ready.exists() for _, ready in process_args):
+        if time.monotonic() >= deadline:
+            for process, _ in process_args:
+                process.kill()
+            raise AssertionError("Both writers must reach the gate.")
+        time.sleep(0.02)
+    gate.write_text("", encoding="utf-8")
+    results = []
+    for process, _ in process_args:
+        stdout, stderr = process.communicate(timeout=15)
+        assert process.returncode == 0, stderr
+        results.append(stdout.strip())
+    assert results.count("saved") == count
+    assert results.count("duplicate") == 2 - count
+    assert len(profiles.read_profile_map(profile_file)) == count
