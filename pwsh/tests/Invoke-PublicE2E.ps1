@@ -357,12 +357,19 @@ GO
 CREATE VIEW dbo.IndexedDocuments WITH SCHEMABINDING AS SELECT Id, Body FROM dbo.Documents;
 GO
 CREATE UNIQUE CLUSTERED INDEX IX_Documents ON dbo.IndexedDocuments (Id);
+CREATE TABLE dbo.FullTextTable (Id int NOT NULL CONSTRAINT PK_FullTextTable PRIMARY KEY, Body nvarchar(200) NOT NULL);
+GO
 CREATE FULLTEXT CATALOG TestCatalog;
 GO
 CREATE FULLTEXT INDEX ON dbo.IndexedDocuments (Body) KEY INDEX IX_Documents ON TestCatalog;
 GO
+CREATE FULLTEXT INDEX ON dbo.FullTextTable (Body) KEY INDEX PK_FullTextTable ON TestCatalog;
+GO
 CREATE VIEW dbo.IndexedDocMatch AS
 SELECT Id FROM dbo.IndexedDocuments WITH (NOEXPAND) WHERE CONTAINS(Body, N'phrase');
+GO
+CREATE VIEW dbo.FullTextTableView AS
+SELECT Id FROM dbo.FullTextTable WHERE CONTAINS(Body, N'phrase');
 GO
 '@ | Out-Null
 
@@ -382,6 +389,14 @@ WHERE f.object_id = OBJECT_ID(N'dbo.IndexedDocuments', N'V');
 '@
         Assert-E2EEqual -Expected 'IX_Documents' -Actual $restored.KeyName -Context "$mode Full-Text key"
         Assert-E2EEqual -Expected $true -Actual ($restored.DependentView -is [int]) -Context "$mode Full-Text dependent view"
+        $tableFt = Invoke-E2ESql -Database $target -Query @'
+SELECT (SELECT i.name FROM sys.fulltext_indexes AS f
+        JOIN sys.indexes AS i ON i.object_id = f.object_id AND i.index_id = f.unique_index_id
+        WHERE f.object_id = OBJECT_ID(N'dbo.FullTextTable', N'U')) AS KeyName,
+       OBJECT_ID(N'dbo.FullTextTableView', N'V') AS DependentView;
+'@
+        Assert-E2EEqual -Expected 'PK_FullTextTable' -Actual $tableFt.KeyName -Context "$mode table Full-Text key"
+        Assert-E2EEqual -Expected $true -Actual ($tableFt.DependentView -is [int]) -Context "$mode table Full-Text dependent view"
         Write-Output "$mode Full-Text dependency without XTP passed."
     }
 }
