@@ -1,5 +1,5 @@
 :ON ERROR EXIT
--- Schema only. Included steps: 48. Steps with warnings: 15; see Install.warnings.txt.
+-- Schema only. Included steps: 48. Steps with warnings: 17; see Install.warnings.txt.
 IF @@TRANCOUNT <> 0 THROW 51002, 'Run the memory-optimized installation outside a transaction.', 1;
 SET IMPLICIT_TRANSACTIONS OFF;
 IF ISNULL(USER_NAME(), N'') <> N'dbo' THROW 51001, 'Run as the owner (dbo) of the empty target database.', 1;
