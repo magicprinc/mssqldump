@@ -49,19 +49,20 @@ For a database list or a PowerShell credential object, call `pwsh/Export-MssqlDu
 
 ### Use another Windows account
 
-If SQL Server expects a different Windows account, start PowerShell with that account for network access. Windows prompts for the password.
+Use `-WindowsDomainAuth` with a Windows `PSCredential` to authenticate to SQL Server through a domain account on Windows. Use `DOMAIN\user` or `user@domain` as the credential name, or pass an explicit NetBIOS domain with `-Domain` when the user name is unqualified. The exporter impersonates that account only while opening the SQL connection and reverts it immediately.
 
 ```powershell
-runas.exe /netonly /user:CONTOSO\alice pwsh.exe
+$login = Get-Credential 'CONTOSO\alice'
+./pwsh/Export-MssqlDump.ps1 -Server 'sql.example.com' -Credential $login `
+    -WindowsDomainAuth -Database Orders -OutputDirectory './Orders-schema'
+
+# Unqualified user name: specify the domain explicitly.
+$login = Get-Credential 'alice'
+./pwsh/Export-MssqlDump.ps1 -Server 'sql.example.com' -Credential $login `
+    -WindowsDomainAuth -Domain CONTOSO -Database Orders -OutputDirectory './Orders-schema'
 ```
 
-In the new PowerShell window, open the project folder and run
-
-```powershell
-.\pwsh\bin\mssqldump.cmd -Server sql.example.com -Database Orders
-```
-
-Omit credentials on the export command. A profile set to `windows` also uses the Windows credentials of that session. Windows negotiates Kerberos or NTLM with the server.
+You can also start PowerShell under that account (`runas.exe /netonly /user:CONTOSO\alice pwsh.exe`) and omit credentials, or use a profile set to `windows` to use the Windows credentials of the current session. Windows negotiates Kerberos or NTLM with the server.
 
 ### Export several databases
 
@@ -94,7 +95,7 @@ Run the wizard from the project folder. It checks the connection and schema acce
 ./pwsh/Write-MssqlInstallFromDatabase.ps1 -Profile Orders -OutputDirectory './Orders-install'
 ```
 
-Choose `windows` to use your current Windows identity. Enter `lpc:.` for the default local SQL Server instance. For SQL logins, install and register a local SecretStore first. Reuse an existing registration if you have one.
+Choose `windows` to use your current Windows identity, `windows-domain` for a named domain Windows account, or `sql` for a SQL login. Enter `lpc:.` for the default local SQL Server instance. For `windows-domain` and SQL logins, install and register a local SecretStore first. Reuse an existing registration if you have one.
 
 ```powershell
 Install-Module Microsoft.PowerShell.SecretManagement -RequiredVersion 1.1.2 -Scope CurrentUser
@@ -102,9 +103,9 @@ Install-Module Microsoft.PowerShell.SecretStore -RequiredVersion 1.0.6 -Scope Cu
 Register-SecretVault -Name MssqlDumpLocal -ModuleName Microsoft.PowerShell.SecretStore
 ```
 
-Enter the registration name in the wizard. It saves connection settings to `$HOME/.config/fink/mssqldump/credentials.json` and stores SQL credentials in SecretStore. Keep the config in a directory you control. If needed, use `-Database` to override the database saved in the profile.
+Enter the registration name in the wizard. It saves connection settings to `$HOME/.config/fink/mssqldump/credentials.json` and stores credentials for `windows-domain` and `sql` profiles in SecretStore. For `windows-domain`, give a `DOMAIN\user` or `user@domain` name, or provide the NetBIOS domain separately. Keep the config in a directory you control. If needed, use `-Database` to override the database saved in the profile.
 
-Existing named JSON entries with `type: mssql`, `host`, `port`, `user` and `password` also work from the same file. Pass `-Database` for these entries. The wizard adds new profiles in the SecretStore or Windows format. For a test server with an untrusted certificate, pass `-TrustServerCertificate` on each command that connects.
+Existing named JSON entries with `type: mssql`, `host`, `port`, `user` and `password` also work from the same file. By default these legacy entries use SQL authentication. Add `"domain": "CONTOSO"` to use the `user` and `password` as a Windows domain account, or override an existing legacy entry on the command line with `-Profile Prod -WindowsDomainAuth -Domain CONTOSO`; the profile is not modified. Pass `-Database` for legacy entries. The wizard adds new profiles in the SecretStore or Windows format. For a test server with an untrusted certificate, pass `-TrustServerCertificate` on each command that connects.
 
 ## Install in an empty database
 

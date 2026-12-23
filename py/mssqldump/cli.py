@@ -29,6 +29,13 @@ def _add_connection_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "-LocalWindowsAuth", "--local-windows-auth", action="store_true", dest="local_windows_auth"
     )
+    parser.add_argument(
+        "-WindowsDomainAuth",
+        "--windows-domain-auth",
+        action="store_true",
+        dest="windows_domain_auth",
+    )
+    parser.add_argument("-Domain", "--domain", dest="windows_domain")
     parser.add_argument("-Profile", "-ConnectionProfile", "--profile", dest="profile")
     parser.add_argument("-ModulePath", "--module-path", dest="module_path")
     parser.add_argument(
@@ -127,6 +134,8 @@ def _resolve_settings(
     profile = getattr(args, "profile", None)
     server = getattr(args, "server", None)
     local_windows = bool(getattr(args, "local_windows_auth", False))
+    windows_domain_auth = bool(getattr(args, "windows_domain_auth", False))
+    windows_domain = getattr(args, "windows_domain", None)
     direct = bool(getattr(args, "direct_compatibility", False))
     if profile:
         if server or local_windows:
@@ -139,12 +148,28 @@ def _resolve_settings(
                 "Specify credentials in the profile or on the command line, not both.",
             )
         resolved = resolve_profile(profile_path(), profile, selected_database)
+        domain_auth = resolved.windows_domain_auth
+        domain_name = resolved.windows_domain or None
+        if windows_domain_auth or windows_domain is not None:
+            if resolved.local_windows_auth:
+                raise MssqlDumpError(
+                    "Profiles using local Windows shared memory cannot use -WindowsDomainAuth.",
+                )
+            if resolved.username is None or resolved.password is None:
+                raise MssqlDumpError(
+                    "The selected profile does not contain credentials for -WindowsDomainAuth.",
+                )
+            domain_auth = True
+            if windows_domain is not None:
+                domain_name = windows_domain
         return (
             ExportSettings(
                 server=resolved.server,
                 username=resolved.username,
                 password=resolved.password,
                 local_windows_auth=resolved.local_windows_auth,
+                windows_domain_auth=domain_auth,
+                windows_domain=domain_name,
                 module_path=args.module_path,
                 trust_server_certificate=args.trust_server_certificate,
                 security=args.security,
@@ -152,25 +177,34 @@ def _resolve_settings(
             ),
             resolved.database,
         )
+    if local_windows and windows_domain_auth:
+        raise MssqlDumpError("Specify either -LocalWindowsAuth or -WindowsDomainAuth.")
     if local_windows:
         if server:
             raise MssqlDumpError("Specify either -Server or -LocalWindowsAuth.")
     elif not server:
         raise MssqlDumpError("Specify -Server or -LocalWindowsAuth.")
+    if windows_domain is not None and not windows_domain_auth:
+        raise MssqlDumpError("Specify -Domain only with -WindowsDomainAuth.")
     username = getattr(args, "username", None)
     password = getattr(args, "password", None)
     if password is not None and username is None:
         raise MssqlDumpError("Specify --username with --password.")
+    if windows_domain_auth and username is None:
+        raise MssqlDumpError("Specify --username with -WindowsDomainAuth.")
     if username is not None and password is None:
         import getpass
 
-        password = getpass.getpass("SQL password: ")
+        prompt = "Windows password: " if windows_domain_auth else "SQL password: "
+        password = getpass.getpass(prompt)
     return (
         ExportSettings(
             server=server,
             username=username,
             password=password,
             local_windows_auth=local_windows,
+            windows_domain_auth=windows_domain_auth,
+            windows_domain=windows_domain,
             module_path=args.module_path,
             trust_server_certificate=args.trust_server_certificate,
             security=args.security,

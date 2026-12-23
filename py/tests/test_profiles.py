@@ -263,3 +263,86 @@ def test_coordinates_concurrent_profile_additions(
     assert results.count("saved") == count
     assert results.count("duplicate") == 2 - count
     assert len(profiles.read_profile_map(profile_file)) == count
+
+
+def test_reads_legacy_windows_domain_profile(profile_file: Path) -> None:
+    fixture = (
+        '{"prod":{"type":"mssql","host":"sql.example.com","port":1433,'
+        '"user":"fixture-user","password":"fixture-password","domain":"EXAMPLE"}}'
+    )
+    profile_file.write_text(fixture, encoding="utf-8")
+    resolved = profiles.resolve_profile(profile_file, "prod", "Fixture")
+    assert resolved.server == "tcp:sql.example.com,1433"
+    assert resolved.username == "fixture-user"
+    assert resolved.password == "fixture-password"
+    assert resolved.windows_domain_auth is True
+    assert resolved.windows_domain == "EXAMPLE"
+    assert resolved.local_windows_auth is False
+    assert profile_file.read_text(encoding="utf-8") == fixture
+
+
+@pytest.mark.parametrize("domain", ['""', "null", "123", '"   "'])
+def test_rejects_invalid_legacy_domain_field(profile_file: Path, domain: str) -> None:
+    fixture = (
+        '{"prod":{"type":"mssql","host":"sql.example.com","port":1433,'
+        '"user":"fixture-user","password":"fixture-password","domain":' + domain + "}}"
+    )
+    profile_file.write_text(fixture, encoding="utf-8")
+    with pytest.raises(MssqlDumpError, match="Invalid legacy MSSQL profile"):
+        profiles.resolve_profile(profile_file, "prod", "Fixture")
+
+
+def test_supports_windows_domain_profile_with_secret_store(
+    profile_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        profiles, "assert_profile_vault", lambda name: calls.append(("vault", name))
+    )
+    monkeypatch.setattr(
+        profiles,
+        "get_secret_credential",
+        lambda secret, vault: ("fixture-user", "fixture-password"),
+    )
+    fixture = (
+        '{"remote":{"server":"tcp:sql.example.com,1433","database":"Orders",'
+        '"auth":"windows-domain","domain":"EXAMPLE","vault":"LocalVault",'
+        '"secret":"mssqldump-profile-0123456789abcdef0123456789abcdef"}}'
+    )
+    profile_file.write_text(fixture, encoding="utf-8")
+    resolved = profiles.resolve_profile(profile_file, "remote")
+    assert resolved.username == "fixture-user"
+    assert resolved.password == "fixture-password"
+    assert resolved.windows_domain_auth is True
+    assert resolved.windows_domain == "EXAMPLE"
+    assert resolved.local_windows_auth is False
+    assert calls == [("vault", "LocalVault")]
+
+
+def test_windows_domain_profile_rejects_domain_on_other_auth_modes(profile_file: Path) -> None:
+    fixture = (
+        '{"sql":{"server":"sql.example.com","database":"Fixture","auth":"sql",'
+        '"domain":"EXAMPLE","vault":"LocalVault",'
+        '"secret":"mssqldump-profile-0123456789abcdef0123456789abcdef"},'
+        '"local":{"server":"lpc:.","database":"Fixture","auth":"windows","domain":"EXAMPLE"}}'
+    )
+    profile_file.write_text(fixture, encoding="utf-8")
+    with pytest.raises(MssqlDumpError, match="Invalid MSSQL profile"):
+        profiles.resolve_profile(profile_file, "sql")
+    with pytest.raises(MssqlDumpError, match="Invalid MSSQL profile"):
+        profiles.resolve_profile(profile_file, "local")
+
+
+def test_splits_windows_domain_identity() -> None:
+    from mssqldump import common
+
+    assert common._split_windows_identity("EXAMPLE\\user", None) == ("user", "EXAMPLE")
+    assert common._split_windows_identity("user@example.com", "IGNORED") == (
+        "user@example.com",
+        "",
+    )
+    assert common._split_windows_identity("user", "EXAMPLE") == ("user", "EXAMPLE")
+    with pytest.raises(MssqlDumpError, match="domain does not match"):
+        common._split_windows_identity("EXAMPLE\\user", "OTHER")
+    with pytest.raises(MssqlDumpError, match="DOMAIN"):
+        common._split_windows_identity("EXAMPLE\\", None)

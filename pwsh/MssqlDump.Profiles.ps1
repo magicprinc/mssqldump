@@ -72,6 +72,14 @@ function Resolve-MssqlLegacyProfile([System.Text.Json.Nodes.JsonObject]$Entry, [
     $hostName = Get-MssqlProfileText ($Entry['host'])
     $userName = Get-MssqlProfileText ($Entry['user'])
     $password = Get-MssqlProfileText ($Entry['password'])
+    $domainPresent = $Entry.ContainsKey('domain')
+    $domainName = ''
+    if ($domainPresent) {
+        $domainName = Get-MssqlProfileText ($Entry['domain'])
+        if ([string]::IsNullOrWhiteSpace($domainName)) {
+            throw 'Invalid legacy MSSQL profile. Check type, host, port, user and password.'
+        }
+    }
     $port = 0
 
     if ((Get-MssqlProfileText ($Entry['type'])) -ne 'mssql' -or
@@ -87,12 +95,17 @@ function Resolve-MssqlLegacyProfile([System.Text.Json.Nodes.JsonObject]$Entry, [
     }
     $securePassword.MakeReadOnly()
 
-    @{
+    $result = @{
         Server           = "tcp:${hostName},$port"
         Database         = $Database
         Credential       = [pscredential]::new($userName, $securePassword)
         LocalWindowsAuth = $false
     }
+    if ($domainPresent) {
+        $result.WindowsDomainAuth = $true
+        $result.WindowsDomain = $domainName
+    }
+    return $result
 }
 
 function Resolve-MssqlProfile([string]$Path, [string]$Name, [string]$Database) {
@@ -118,13 +131,22 @@ function Resolve-MssqlProfile([string]$Path, [string]$Name, [string]$Database) {
     Assert-MssqlProfileDatabase $Database
     $serverName = Get-MssqlProfileText ($entry['server'])
     $auth = Get-MssqlProfileText ($entry['auth'])
+    $domainPresent = $entry.ContainsKey('domain')
+    $domainName = ''
+    $domainValid = $true
+    if ($domainPresent) {
+        $domainName = Get-MssqlProfileText ($entry['domain'])
+        if ($auth -ne 'windows-domain' -or [string]::IsNullOrWhiteSpace($domainName)) {
+            $domainValid = $false
+        }
+    }
     if ([string]::IsNullOrWhiteSpace($serverName) -or $serverName.Contains(';') -or
-        $auth -notin 'windows', 'sql' -or $entry.ContainsKey('password')) {
+        $auth -notin 'windows', 'sql', 'windows-domain' -or $entry.ContainsKey('password') -or !$domainValid) {
         throw 'Invalid MSSQL profile. Check server and authentication settings.'
     }
 
     $credential = $null
-    if ($auth -eq 'sql') {
+    if ($auth -in 'sql', 'windows-domain') {
         $vaultName = Get-MssqlProfileText ($entry['vault'])
         $secretName = Get-MssqlProfileText ($entry['secret'])
         if ($secretName -cnotmatch '\Amssqldump-profile-[0-9a-f]{32}\z') {
@@ -142,12 +164,17 @@ function Resolve-MssqlProfile([string]$Path, [string]$Name, [string]$Database) {
         }
     }
 
-    @{
+    $result = @{
         Server           = $serverName
         Database         = $Database
         Credential       = $credential
         LocalWindowsAuth = ($auth -eq 'windows' -and $serverName -ieq 'lpc:.')
     }
+    if ($auth -eq 'windows-domain') {
+        $result.WindowsDomainAuth = $true
+        $result.WindowsDomain = $domainName
+    }
+    return $result
 }
 
 function Assert-MssqlProfileNameAvailable([System.Text.Json.Nodes.JsonObject]$Profiles, [string]$Name) {

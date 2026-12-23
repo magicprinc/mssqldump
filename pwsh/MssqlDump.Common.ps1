@@ -23,11 +23,104 @@ function Assert-MssqlSchemaAccess($Connection, [string]$Database) {
     }
 }
 
+function Resolve-MssqlWindowsIdentity([string]$UserName, [string]$Domain) {
+    $user = ([string]$UserName).Trim()
+    $selectedDomain = ([string]$Domain).Trim()
+    if ([string]::IsNullOrWhiteSpace($user)) {
+        throw 'Windows domain authentication requires a user name.'
+    }
+    if ($user.Contains('\')) {
+        $parts = $user.Split('\', 2)
+        if ([string]::IsNullOrWhiteSpace($parts[0]) -or [string]::IsNullOrWhiteSpace($parts[1])) {
+            throw 'Windows user name must be DOMAIN\user.'
+        }
+        if ($selectedDomain -and $selectedDomain -ine $parts[0]) {
+            throw 'Windows user name domain does not match the supplied domain.'
+        }
+        return [pscustomobject]@{ User = $parts[1].Trim(); Domain = $parts[0].Trim() }
+    }
+    if ($user.Contains('@')) {
+        return [pscustomobject]@{ User = $user; Domain = '' }
+    }
+    return [pscustomobject]@{ User = $user; Domain = $selectedDomain }
+}
+
+function Initialize-MssqlWindowsLogon {
+    if ('MssqlWindowsLogon' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public sealed class MssqlWindowsLogon : IDisposable {
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool LogonUser(string user, string domain, string password, int type, int provider, out IntPtr token);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool ImpersonateLoggedOnUser(IntPtr token);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool RevertToSelf();
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr handle);
+    private IntPtr token;
+    private bool active;
+    public MssqlWindowsLogon(string user, string domain, string password) {
+        IntPtr newToken;
+        if (!LogonUser(user, string.IsNullOrEmpty(domain) ? null : domain, password, 9, 0, out newToken))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        token = newToken;
+        if (!ImpersonateLoggedOnUser(token)) {
+            int error = Marshal.GetLastWin32Error();
+            CloseHandle(token);
+            token = IntPtr.Zero;
+            throw new Win32Exception(error);
+        }
+        active = true;
+    }
+    public void Dispose() {
+        if (active) {
+            RevertToSelf();
+            active = false;
+        }
+        if (token != IntPtr.Zero) {
+            CloseHandle(token);
+            token = IntPtr.Zero;
+        }
+    }
+}
+'@
+}
+
+function Open-MssqlWindowsConnection($Builder, [PSCredential]$Credential, [string]$Domain) {
+    if (!$IsWindows) {
+        throw 'Windows domain authentication requires Windows.'
+    }
+    if (!$Credential) {
+        throw 'Windows domain authentication requires -Credential.'
+    }
+    $identity = Resolve-MssqlWindowsIdentity -UserName $Credential.UserName -Domain $Domain
+    Initialize-MssqlWindowsLogon
+    $plainPassword = $Credential.GetNetworkCredential().Password
+    $logon = $null
+    $connection = $null
+    try {
+        $logon = [MssqlWindowsLogon]::new($identity.User, $identity.Domain, $plainPassword)
+        $integrated = [Microsoft.Data.SqlClient.SqlConnectionStringBuilder]::new($Builder.ConnectionString)
+        $integrated['Integrated Security'] = $true
+        $connection = [Microsoft.Data.SqlClient.SqlConnection]::new($integrated.ConnectionString)
+        $connection.Open()
+        return $connection
+    } catch {
+        if ($null -ne $connection) { $connection.Dispose() }
+        throw
+    } finally {
+        if ($null -ne $logon) { $logon.Dispose() }
+    }
+}
+
 function Open-MssqlSchemaConnection {
     param(
         [string]$Database, [string]$ApplicationName, [string]$Server, [PSCredential]$Credential,
         [bool]$LocalWindowsAuth, [string]$ModulePath, [bool]$TrustServerCertificate, [switch]$ProfileConnection,
-        [switch]$CatalogOnly
+        [switch]$CatalogOnly, [bool]$WindowsDomainAuth, [string]$WindowsDomain
     )
     $skipCertificateCheck = [bool]$TrustServerCertificate
     if ($LocalWindowsAuth) {
@@ -80,16 +173,19 @@ function Open-MssqlSchemaConnection {
             Write-Warning 'TLS remains enabled, but the server certificate will not be verified for this connection.'
         }
         # Without SQL credentials, use the current Windows identity.
-        if ($Credential) {
+        if ($WindowsDomainAuth) {
+            $c = Open-MssqlWindowsConnection -Builder $b -Credential $Credential -Domain $WindowsDomain
+        } elseif ($Credential) {
             $secret = $Credential.Password.Copy()
             $secret.MakeReadOnly()
             $cred = [Microsoft.Data.SqlClient.SqlCredential]::new($Credential.UserName, $secret)
             $c = [Microsoft.Data.SqlClient.SqlConnection]::new($b.ConnectionString, $cred)
+            $c.Open()
         } else {
             $b['Integrated Security'] = $true
             $c = [Microsoft.Data.SqlClient.SqlConnection]::new($b.ConnectionString)
+            $c.Open()
         }
-        $c.Open()
         if ($CatalogOnly) {
             return [pscustomobject]@{ Connection = $c; Secret = $secret }
         }

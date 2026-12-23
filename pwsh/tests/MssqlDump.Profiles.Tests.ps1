@@ -178,3 +178,79 @@ Describe 'MSSQL connection profiles' {
         }
     }
 }
+
+Describe 'MSSQL Windows domain profiles' {
+    BeforeAll {
+        $sourceRoot = Split-Path -Parent $PSScriptRoot
+        . (Join-Path $sourceRoot 'MssqlDump.Profiles.ps1')
+        . (Join-Path $sourceRoot 'MssqlDump.Common.ps1')
+    }
+
+    BeforeEach {
+        $script:profileFile = Join-Path $TestDrive ('domain-' + [guid]::NewGuid().ToString('N') + '.json')
+    }
+
+    It 'reads a legacy domain profile and exposes Windows domain auth fields' {
+        $fixture = '{"prod":{"type":"mssql","host":"sql.example.com","port":1433,"user":"fixture-user","password":"fixture-password","domain":"EXAMPLE"}}'
+        [IO.File]::WriteAllText($script:profileFile, $fixture)
+
+        $parameters = Resolve-MssqlProfile -Path $script:profileFile -Name 'prod' -Database 'Fixture'
+        $parameters.Server | Should -Be 'tcp:sql.example.com,1433'
+        $parameters.WindowsDomainAuth | Should -BeTrue
+        $parameters.WindowsDomain | Should -Be 'EXAMPLE'
+        $parameters.LocalWindowsAuth | Should -BeFalse
+        ($parameters.Credential.GetNetworkCredential().Password -ceq 'fixture-password') | Should -BeTrue
+    }
+
+    It 'rejects an empty or non-string legacy domain' {
+        foreach ($domain in @('""', 'null', '123', '"   "')) {
+            $fixture = '{"prod":{"type":"mssql","host":"sql.example.com","port":1433,"user":"fixture-user","password":"fixture-password","domain":' + $domain + '}}'
+            [IO.File]::WriteAllText($script:profileFile, $fixture)
+            { Resolve-MssqlProfile -Path $script:profileFile -Name 'prod' -Database 'Fixture' } | Should -Throw '*Invalid legacy MSSQL profile*'
+        }
+    }
+
+    It 'resolves a windows-domain profile credential from SecretStore' {
+        Mock Assert-MssqlProfileVault {}
+        Mock Get-Secret {
+            $secure = [securestring]::new()
+            foreach ($character in 'fixture-password'.ToCharArray()) { $secure.AppendChar($character) }
+            $secure.MakeReadOnly()
+            [pscredential]::new('EXAMPLE\fixture-user', $secure)
+        }
+        $fixture = '{"remote":{"server":"tcp:sql.example.com,1433","database":"Orders","auth":"windows-domain","domain":"EXAMPLE","vault":"LocalVault","secret":"mssqldump-profile-0123456789abcdef0123456789abcdef"}}'
+        [IO.File]::WriteAllText($script:profileFile, $fixture)
+
+        $parameters = Resolve-MssqlProfile -Path $script:profileFile -Name 'remote'
+        $parameters.WindowsDomainAuth | Should -BeTrue
+        $parameters.WindowsDomain | Should -Be 'EXAMPLE'
+        $parameters.LocalWindowsAuth | Should -BeFalse
+        $parameters.Credential.UserName | Should -Be 'EXAMPLE\fixture-user'
+        Should -Invoke Assert-MssqlProfileVault -Times 1 -Exactly
+    }
+
+    It 'rejects a domain field on SQL or current Windows profiles' {
+        $fixture = '{"sql":{"server":"sql.example.com","database":"Fixture","auth":"sql","domain":"EXAMPLE","vault":"Local","secret":"mssqldump-profile-0123456789abcdef0123456789abcdef"},"local":{"server":"lpc:.","database":"Fixture","auth":"windows","domain":"EXAMPLE"}}'
+        [IO.File]::WriteAllText($script:profileFile, $fixture)
+
+        { Resolve-MssqlProfile -Path $script:profileFile -Name 'sql' } | Should -Throw '*Invalid MSSQL profile*'
+        { Resolve-MssqlProfile -Path $script:profileFile -Name 'local' } | Should -Throw '*Invalid MSSQL profile*'
+    }
+
+    It 'splits DOMAIN\user, UPN and explicit domain identities' {
+        $qualified = Resolve-MssqlWindowsIdentity -UserName 'EXAMPLE\fixture-user' -Domain ''
+        $qualified.User | Should -Be 'fixture-user'
+        $qualified.Domain | Should -Be 'EXAMPLE'
+
+        $upn = Resolve-MssqlWindowsIdentity -UserName 'fixture-user@example.com' -Domain 'IGNORED'
+        $upn.User | Should -Be 'fixture-user@example.com'
+        $upn.Domain | Should -Be ''
+
+        $plain = Resolve-MssqlWindowsIdentity -UserName 'fixture-user' -Domain 'EXAMPLE'
+        $plain.User | Should -Be 'fixture-user'
+        $plain.Domain | Should -Be 'EXAMPLE'
+
+        { Resolve-MssqlWindowsIdentity -UserName 'EXAMPLE\fixture-user' -Domain 'OTHER' } | Should -Throw '*does not match*'
+        { Resolve-MssqlWindowsIdentity -UserName 'EXAMPLE\' -Domain '' } | Should -Throw '*DOMAIN\user*'
+    }
+}

@@ -63,3 +63,106 @@ def test_cli_requires_output_for_install_from_database(
     )
     captured = capsys.readouterr()
     assert "Specify -OutputDirectory" in captured.err
+
+
+def test_cli_windows_domain_auth_rejects_conflicting_or_incomplete_arguments(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert (
+        cli.main(
+            [
+                "export",
+                "-Server",
+                "sql.example.com",
+                "-Database",
+                "Fixture",
+                "-LocalWindowsAuth",
+                "-WindowsDomainAuth",
+            ]
+        )
+        == 1
+    )
+    assert "Specify either -LocalWindowsAuth or -WindowsDomainAuth." in capsys.readouterr().err
+    assert (
+        cli.main(
+            [
+                "export",
+                "-Server",
+                "sql.example.com",
+                "-Database",
+                "Fixture",
+                "-WindowsDomainAuth",
+                "--password",
+                "secret",
+            ]
+        )
+        == 1
+    )
+    assert "Specify --username with --password." in capsys.readouterr().err
+    assert (
+        cli.main(
+            [
+                "export",
+                "-Server",
+                "sql.example.com",
+                "-Database",
+                "Fixture",
+                "-WindowsDomainAuth",
+            ]
+        )
+        == 1
+    )
+    assert "Specify --username with -WindowsDomainAuth." in capsys.readouterr().err
+    assert (
+        cli.main(
+            [
+                "export",
+                "-Server",
+                "sql.example.com",
+                "-Database",
+                "Fixture",
+                "-Domain",
+                "EXAMPLE",
+            ]
+        )
+        == 1
+    )
+    assert "Specify -Domain only with -WindowsDomainAuth." in capsys.readouterr().err
+
+
+def test_cli_overrides_legacy_profile_with_windows_domain(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from mssqldump.profiles import ResolvedConnection
+
+    monkeypatch.setattr(cli, "profile_path", lambda: tmp_path / "credentials.json")
+    monkeypatch.setattr(
+        cli,
+        "resolve_profile",
+        lambda *_args: ResolvedConnection(
+            server="tcp:sql.example.com,1433",
+            database="Fixture",
+            username="fixture-user",
+            password="fixture-password",
+        ),
+    )
+    args = cli._build_parser().parse_args(
+        [
+            "export",
+            "-Profile",
+            "Prod",
+            "-Database",
+            "Fixture",
+            "-WindowsDomainAuth",
+            "-Domain",
+            "EXAMPLE",
+        ]
+    )
+    settings, database = cli._resolve_settings(args, "Fixture")
+    assert database == "Fixture"
+    assert settings.server == "tcp:sql.example.com,1433"
+    assert settings.windows_domain_auth is True
+    assert settings.windows_domain == "EXAMPLE"
+    assert settings.username == "fixture-user"
+    assert settings.password == "fixture-password"

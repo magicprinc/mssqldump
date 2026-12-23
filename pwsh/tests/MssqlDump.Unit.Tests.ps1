@@ -789,3 +789,16 @@ GO
         (Test-MssqlTriggerOrderCall -Statement $ast.Batches[0].Statements[0] -Parser $parser) | Should -BeNullOrEmpty
     }
 }
+
+Describe 'Windows domain authentication arguments' {
+    BeforeAll {
+        $script:exportScript = Join-Path (Split-Path -Parent $PSScriptRoot) 'Export-MssqlDump.ps1'
+    }
+
+    It 'requires credentials for domain authentication and permits -Domain only with it' {
+        { & $script:exportScript -Server 'sql.example.com' -Database 'Fixture' -WindowsDomainAuth } |
+            Should -Throw '*Specify -Credential with -WindowsDomainAuth*'
+        { & $script:exportScript -Server 'sql.example.com' -Database 'Fixture' -Domain 'EXAMPLE' } |
+            Should -Throw '*Specify -Domain only with -WindowsDomainAuth*'
+    }
+}

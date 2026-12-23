@@ -51,15 +51,25 @@ launchers mirror the PowerShell ones and default to `export`:
 py\bin\mssqldump.cmd -Profile Orders -OutputDirectory "Orders schema"
 ```
 
-`--security Roles|Full|None`, Windows authentication (`-LocalWindowsAuth` or a
-`windows` profile), SQL authentication, and the `credentials.json` profile
-format are supported. Legacy `type: mssql` JSON entries and current
-`auth: windows`/`auth: sql` entries are read from
-`$HOME/.config/fink/mssqldump/credentials.json`. SQL secrets for current
-profiles live in Microsoft.PowerShell.SecretStore; reading/writing them calls
-the installed PowerShell SecretManagement modules through `pwsh` and never
-prints the secret. Without those modules, legacy JSON entries and Windows
-profiles work without PowerShell modules.
+`--security Roles|Full|None`, Windows authentication (`-LocalWindowsAuth`, a
+`windows` profile for the current identity, or `-WindowsDomainAuth` with
+`--username`/`--password` and optional `--domain` for a named domain account),
+SQL authentication, and the `credentials.json` profile format are supported.
+Use `DOMAIN\user` or `user@domain` as the user name, or supply `--domain` for an
+unqualified name. Domain logon uses Win32 `LogonUserW` with
+`LOGON32_LOGON_NEW_CREDENTIALS` and reverts the impersonation after opening the
+connection.
+
+Legacy `type: mssql` JSON entries support an optional `"domain"` field for
+Windows domain authentication; without it they use SQL authentication. Current
+profiles accept `auth: windows`, `auth: windows-domain` and `auth: sql` in
+`$HOME/.config/fink/mssqldump/credentials.json`. Credentials for current
+`windows-domain` and SQL profiles live in Microsoft.PowerShell.SecretStore;
+reading/writing them calls the installed PowerShell SecretManagement modules
+through `pwsh` and never prints the secret. Without those modules, legacy JSON
+entries and current `windows` profiles work without PowerShell modules. An
+existing legacy profile can also be overridden from the command line with
+`-Profile Prod -WindowsDomainAuth -Domain CONTOSO` without editing the profile.
 
 ## Compatibility
 

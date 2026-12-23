@@ -45,6 +45,8 @@ class ExportSettings:
     username: str | None = None
     password: str | None = None
     local_windows_auth: bool = False
+    windows_domain_auth: bool = False
+    windows_domain: str | None = None
     module_path: str | os.PathLike[str] | None = None
     trust_server_certificate: bool = False
     security: str = "Roles"
@@ -139,6 +141,8 @@ def _export_database(
         username=settings.username,
         password=settings.password,
         local_windows_auth=settings.local_windows_auth,
+        windows_domain_auth=settings.windows_domain_auth,
+        windows_domain=settings.windows_domain,
         module_path=settings.module_path,
         trust_server_certificate=settings.trust_server_certificate,
     )
@@ -476,6 +480,8 @@ def export_batch(
         username=settings.username,
         password=settings.password,
         local_windows_auth=settings.local_windows_auth,
+        windows_domain_auth=settings.windows_domain_auth,
+        windows_domain=settings.windows_domain,
         module_path=settings.module_path,
         trust_server_certificate=settings.trust_server_certificate,
         catalog_only=True,

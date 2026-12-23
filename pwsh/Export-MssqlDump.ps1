@@ -26,6 +26,8 @@ before applying Install.sql to a prepared, empty target database.
 param(
     [Parameter(Mandatory, ParameterSetName = 'Server')][ValidateNotNullOrEmpty()][string]$Server,
     [Parameter(ParameterSetName = 'Server')][PSCredential]$Credential,
+    [Parameter(ParameterSetName = 'Server')][Parameter(ParameterSetName = 'Profile')][switch]$WindowsDomainAuth,
+    [Parameter(ParameterSetName = 'Server')][Parameter(ParameterSetName = 'Profile')][string]$Domain,
     [Parameter(Mandatory, ParameterSetName = 'Local')][switch]$LocalWindowsAuth,
     [ValidateNotNullOrEmpty()][string[]]$Database,
     [switch]$AllDatabases,
@@ -38,6 +40,8 @@ param(
 )
 # Resolve named profiles before computing the output path or connecting.
 $ErrorActionPreference = 'Stop'
+if ($WindowsDomainAuth -and $PSCmdlet.ParameterSetName -eq 'Server' -and !$Credential) { throw 'Specify -Credential with -WindowsDomainAuth.' }
+if ($Domain -and !$WindowsDomainAuth) { throw 'Specify -Domain only with -WindowsDomainAuth.' }
 if ($AllDatabases -and $Database) { throw 'Specify either -Database or -AllDatabases.' }
 $batchMode = $AllDatabases -or @($Database).Count -gt 1
 $selectedDatabase = if ($batchMode) { 'master' }elseif ($Database) { $Database[0] }
@@ -45,10 +49,12 @@ if (!$selectedDatabase -and $PSCmdlet.ParameterSetName -ne 'Profile') {
     throw 'Specify -Database or -AllDatabases.'
 }
 $connection = @{
-    Database         = $selectedDatabase
-    Server           = $Server
-    Credential       = $Credential
-    LocalWindowsAuth = [bool]$LocalWindowsAuth
+    Database          = $selectedDatabase
+    Server            = $Server
+    Credential        = $Credential
+    LocalWindowsAuth  = [bool]$LocalWindowsAuth
+    WindowsDomainAuth = [bool]$WindowsDomainAuth
+    WindowsDomain     = $Domain
 }
 $exportOptions = @{
     ModulePath             = $ModulePath
@@ -59,6 +65,13 @@ $exportOptions = @{
 if ($PSCmdlet.ParameterSetName -eq 'Profile') {
     . (Join-Path $PSScriptRoot 'MssqlDump.Profiles.ps1')
     $connection = Resolve-MssqlProfile -Path (Get-MssqlProfilePath) -Name $ConnectionProfile -Database $selectedDatabase
+    if ($WindowsDomainAuth) {
+        if ($connection.LocalWindowsAuth -or !$connection.Credential) {
+            throw 'The selected profile does not contain credentials for -WindowsDomainAuth.'
+        }
+        $connection.WindowsDomainAuth = $true
+        if ($Domain) { $connection.WindowsDomain = $Domain }
+    }
     $connection.ProfileConnection = $true
 }
 . (Join-Path $PSScriptRoot 'MssqlDump.Common.ps1')

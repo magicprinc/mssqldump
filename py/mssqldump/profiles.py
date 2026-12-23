@@ -31,6 +31,8 @@ class ResolvedConnection:
     username: str | None = None
     password: str | None = None
     local_windows_auth: bool = False
+    windows_domain_auth: bool = False
+    windows_domain: str = ""
 
 
 class _DuplicateKeyError(ValueError):
@@ -328,6 +330,15 @@ def _resolve_legacy_profile(entry: dict[str, Any], database: str | None) -> Reso
     host = get_profile_text(entry.get("host"))
     user = get_profile_text(entry.get("user"))
     password = get_profile_text(entry.get("password"))
+    domain_present = "domain" in entry
+    domain_name = ""
+    if domain_present:
+        raw_domain = entry.get("domain")
+        if not isinstance(raw_domain, str) or not raw_domain.strip():
+            raise MssqlDumpError(
+                "Invalid legacy MSSQL profile. Check type, host, port, user and password.",
+            )
+        domain_name = raw_domain.strip()
     raw_port = entry.get("port")
     port: int | None = None
     if isinstance(raw_port, bool) or raw_port is None:
@@ -351,6 +362,15 @@ def _resolve_legacy_profile(entry: dict[str, Any], database: str | None) -> Reso
     if not valid:
         raise MssqlDumpError(
             "Invalid legacy MSSQL profile. Check type, host, port, user and password.",
+        )
+    if domain_name:
+        return ResolvedConnection(
+            server=f"tcp:{host},{port}",
+            database=database,
+            username=user,
+            password=password,
+            windows_domain_auth=True,
+            windows_domain=domain_name,
         )
     return ResolvedConnection(
         server=f"tcp:{host},{port}",
@@ -383,17 +403,28 @@ def resolve_profile(
     assert selected_database is not None
     server_name = get_profile_text(entry.get("server"))
     auth = get_profile_text(entry.get("auth"))
+    domain_present = "domain" in entry
+    domain_name = ""
+    domain_valid = True
+    if domain_present:
+        raw_domain = entry.get("domain")
+        if auth == "windows-domain" and isinstance(raw_domain, str) and raw_domain.strip():
+            domain_name = raw_domain.strip()
+        else:
+            domain_valid = False
     if (
         not server_name.strip()
         or ";" in server_name
-        or auth not in ("windows", "sql")
+        or auth not in ("windows", "sql", "windows-domain")
         or "password" in entry
+        or not domain_valid
     ):
         raise MssqlDumpError("Invalid MSSQL profile. Check server and authentication settings.")
 
     username: str | None = None
     password: str | None = None
-    if auth == "sql":
+    windows_domain_auth = auth == "windows-domain"
+    if auth in ("sql", "windows-domain"):
         vault_name = get_profile_text(entry.get("vault"))
         secret_name = get_profile_text(entry.get("secret"))
         if PROFILE_NAME_PATTERN.fullmatch(secret_name) is None:
@@ -406,6 +437,8 @@ def resolve_profile(
         username=username,
         password=password,
         local_windows_auth=auth == "windows" and server_name.lower() == "lpc:.",
+        windows_domain_auth=windows_domain_auth,
+        windows_domain=domain_name,
     )
 
 
@@ -651,10 +684,10 @@ def new_profile_wizard(
         raise MssqlDumpError("Enter a server or instance.")
     database_name = input("Database: ").strip()
     assert_profile_database(database_name)
-    auth = input("Authentication (windows or sql): ").strip().lower()
-    if auth not in ("windows", "sql"):
-        raise MssqlDumpError("Enter windows or sql.")
-    if auth == "windows" and sys.platform != "win32":
+    auth = input("Authentication (windows, windows-domain or sql): ").strip().lower()
+    if auth not in ("windows", "windows-domain", "sql"):
+        raise MssqlDumpError("Enter windows, windows-domain or sql.")
+    if auth in ("windows", "windows-domain") and sys.platform != "win32":
         raise MssqlDumpError("Windows authentication requires Windows.")
 
     entry: dict[str, Any] = {
@@ -664,17 +697,31 @@ def new_profile_wizard(
     }
     username: str | None = None
     password: str | None = None
-    if auth == "sql":
+    windows_domain: str | None = None
+    if auth in ("sql", "windows-domain"):
         import getpass
 
         vault_name = input("Local SecretStore registration name: ").strip()
         assert_profile_vault(vault_name)
-        username = input("SQL login: ")
-        if not username.strip():
-            raise MssqlDumpError("Enter a SQL login.")
-        password = getpass.getpass("SQL password: ")
-        if not password:
-            raise MssqlDumpError("Enter a SQL password.")
+        if auth == "windows-domain":
+            windows_domain = input(
+                "Windows domain (optional if user is DOMAIN\\user or user@domain): ",
+            ).strip()
+            if windows_domain:
+                entry["domain"] = windows_domain
+            username = input("Windows user (DOMAIN\\user or user@domain): ")
+            if not username.strip():
+                raise MssqlDumpError("Enter a Windows user.")
+            password = getpass.getpass("Windows password: ")
+            if not password:
+                raise MssqlDumpError("Enter a Windows password.")
+        else:
+            username = input("SQL login: ")
+            if not username.strip():
+                raise MssqlDumpError("Enter a SQL login.")
+            password = getpass.getpass("SQL password: ")
+            if not password:
+                raise MssqlDumpError("Enter a SQL password.")
         entry["vault"] = vault_name
         entry["secret"] = "mssqldump-profile-" + uuid.uuid4().hex
 
@@ -687,6 +734,8 @@ def new_profile_wizard(
             username=username,
             password=password,
             local_windows_auth=auth == "windows" and server_name.lower() == "lpc:.",
+            windows_domain_auth=auth == "windows-domain",
+            windows_domain=windows_domain,
             module_path=module_path,
             trust_server_certificate=trust_server_certificate,
             profile_connection=True,
@@ -698,7 +747,7 @@ def new_profile_wizard(
                 f"target \"profile '{name}'\".",
             )
             return False
-        if auth == "sql":
+        if auth in ("sql", "windows-domain"):
             assert username is not None
             assert password is not None
             assert_profile_vault(entry["vault"])

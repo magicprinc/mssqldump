@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import os
 import platform
 import re
@@ -19,6 +20,113 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from mssqldump.models import SourceObject
+
+
+def _is_windows() -> bool:
+    return platform.system() == "Windows"
+
+
+def _split_windows_identity(username: str, domain: str | None) -> tuple[str, str]:
+    user = username.strip()
+    selected_domain = (domain or "").strip()
+    if not user:
+        raise MssqlDumpError("Windows domain authentication requires a user name.")
+    if "\\" in user:
+        embedded_domain, embedded_user = user.split("\\", 1)
+        if not embedded_domain.strip() or not embedded_user.strip():
+            raise MssqlDumpError("Windows user name must be DOMAIN\\user.")
+        if selected_domain and selected_domain.casefold() != embedded_domain.casefold():
+            raise MssqlDumpError("Windows user name domain does not match the supplied domain.")
+        return embedded_user.strip(), embedded_domain.strip()
+    if "@" in user:
+        return user, ""
+    return user, selected_domain
+
+
+class _WindowsLogon:
+    """Impersonate a domain user for the duration of one SQL connection login."""
+
+    def __init__(self, username: str, domain: str | None, password: str) -> None:
+        if not _is_windows():
+            raise MssqlDumpError("Windows domain authentication requires Windows.")
+        if not password:
+            raise MssqlDumpError("Windows domain authentication requires a password.")
+        from ctypes import wintypes
+
+        user, selected_domain = _split_windows_identity(username, domain)
+        self._advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._advapi32.LogonUserW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.LPCWSTR,
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.HANDLE),
+        ]
+        self._advapi32.LogonUserW.restype = wintypes.BOOL
+        self._advapi32.ImpersonateLoggedOnUser.argtypes = [wintypes.HANDLE]
+        self._advapi32.ImpersonateLoggedOnUser.restype = wintypes.BOOL
+        self._advapi32.RevertToSelf.restype = wintypes.BOOL
+        self._kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        self._kernel32.CloseHandle.restype = wintypes.BOOL
+        self._token: Any = None
+        token = wintypes.HANDLE()
+        domain_arg = selected_domain if selected_domain else None
+        if not self._advapi32.LogonUserW(
+            user,
+            domain_arg,
+            password,
+            9,
+            0,
+            ctypes.byref(token),
+        ):
+            code = ctypes.get_last_error()
+            raise MssqlDumpError(
+                f"Windows domain logon failed for {username!r} (Win32 error {code}).",
+            )
+        self._token = token
+        self._active = False
+        if not self._advapi32.ImpersonateLoggedOnUser(token):
+            code = ctypes.get_last_error()
+            self._kernel32.CloseHandle(token)
+            self._token = None
+            raise MssqlDumpError(
+                f"Windows domain impersonation failed for {username!r} (Win32 error {code}).",
+            )
+        self._active = True
+
+    def close(self) -> None:
+        try:
+            if self._active:
+                self._advapi32.RevertToSelf()
+                self._active = False
+        finally:
+            if self._token:
+                self._kernel32.CloseHandle(self._token)
+                self._token = None
+
+    def __enter__(self) -> _WindowsLogon:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self.close()
+
+
+def _open_windows_connection(builder: Any, username: str, password: str, domain: str | None) -> Any:
+    from Microsoft.Data.SqlClient import SqlConnection, SqlConnectionStringBuilder
+
+    integrated = SqlConnectionStringBuilder(builder.ConnectionString)
+    integrated["Integrated Security"] = True
+    connection = SqlConnection(integrated.ConnectionString)
+    try:
+        with _WindowsLogon(username, domain, password):
+            connection.Open()
+    except Exception:
+        with contextlib.suppress(Exception):
+            connection.Dispose()
+        raise
+    return connection
 
 
 @dataclass
@@ -39,10 +147,6 @@ class Session:
             if self.secure_password is not None:
                 self.secure_password.Dispose()
                 self.secure_password = None
-
-
-def _is_windows() -> bool:
-    return platform.system() == "Windows"
 
 
 def _sql_secure_string(password: str) -> Any:
@@ -83,6 +187,8 @@ def open_schema_connection(
     trust_server_certificate: bool = False,
     profile_connection: bool = False,
     catalog_only: bool = False,
+    windows_domain_auth: bool = False,
+    windows_domain: str | None = None,
 ) -> Session:
     """Open a read-only schema connection and optionally attach SMO."""
     runtime = dotnet.ensure_loaded(module_path)
@@ -114,14 +220,23 @@ def open_schema_connection(
     connection = None
     secure_password = None
     try:
-        if username is not None and password is not None:
+        if windows_domain_auth:
+            if not _is_windows():
+                raise MssqlDumpError("Windows domain authentication requires Windows.")
+            if username is None or password is None:
+                raise MssqlDumpError(
+                    "Windows domain authentication requires a user name and password.",
+                )
+            connection = _open_windows_connection(builder, username, password, windows_domain)
+        elif username is not None and password is not None:
             secure_password = _sql_secure_string(password)
             credential = SqlCredential(username, secure_password)
             connection = SqlConnection(builder.ConnectionString, credential)
+            connection.Open()
         else:
             builder["Integrated Security"] = True
             connection = SqlConnection(builder.ConnectionString)
-        connection.Open()
+            connection.Open()
         if catalog_only:
             return Session(connection, None, runtime.manifest, secure_password)
         _assert_schema_access(connection, database)

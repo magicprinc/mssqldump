@@ -35,26 +35,40 @@ if ([string]::IsNullOrWhiteSpace($serverName) -or $serverName.Contains(';')) {
 }
 $databaseName = Read-Host 'Database'
 Assert-MssqlProfileDatabase $databaseName
-$auth = Read-Host 'Authentication (windows or sql)'
-if ($auth -notin 'windows', 'sql') {
-    throw 'Enter windows or sql.'
+$auth = Read-Host 'Authentication (windows, windows-domain or sql)'
+if ($auth -notin 'windows', 'windows-domain', 'sql') {
+    throw 'Enter windows, windows-domain or sql.'
 }
-if ($auth -eq 'windows' -and !$IsWindows) {
+if ($auth -in 'windows', 'windows-domain' -and !$IsWindows) {
     throw 'Windows authentication requires Windows.'
 }
 
 $entry = @{ server = $serverName; database = $databaseName; auth = $auth.ToLowerInvariant() }
 $credential = $null
-if ($auth -eq 'sql') {
+$windowsDomain = ''
+if ($auth -in 'sql', 'windows-domain') {
     $vaultName = Read-Host 'Local SecretStore registration name'
     Assert-MssqlProfileVault $vaultName
-    $userName = Read-Host 'SQL login'
-    if ([string]::IsNullOrWhiteSpace($userName)) {
-        throw 'Enter a SQL login.'
-    }
-    $password = Read-Host 'SQL password' -AsSecureString
-    if (!$password -or !$password.Length) {
-        throw 'Enter a SQL password.'
+    if ($auth -eq 'windows-domain') {
+        $windowsDomain = Read-Host 'Windows domain (optional if user is DOMAIN\user or user@domain)'
+        if (![string]::IsNullOrWhiteSpace($windowsDomain)) { $entry.domain = $windowsDomain }
+        $userName = Read-Host 'Windows user (DOMAIN\user or user@domain)'
+        if ([string]::IsNullOrWhiteSpace($userName)) {
+            throw 'Enter a Windows user.'
+        }
+        $password = Read-Host 'Windows password' -AsSecureString
+        if (!$password -or !$password.Length) {
+            throw 'Enter a Windows password.'
+        }
+    } else {
+        $userName = Read-Host 'SQL login'
+        if ([string]::IsNullOrWhiteSpace($userName)) {
+            throw 'Enter a SQL login.'
+        }
+        $password = Read-Host 'SQL password' -AsSecureString
+        if (!$password -or !$password.Length) {
+            throw 'Enter a SQL password.'
+        }
     }
     $credential = [pscredential]::new($userName, $password)
     $entry.vault = $vaultName
@@ -64,7 +78,8 @@ if ($auth -eq 'sql') {
 $secretCreated = $false
 try {
     $session = Open-MssqlSchemaConnection -Database $databaseName -Server $serverName -Credential $credential `
-        -LocalWindowsAuth ($auth -eq 'windows' -and $serverName -ieq 'lpc:.') -ModulePath $ModulePath `
+        -LocalWindowsAuth ($auth -eq 'windows' -and $serverName -ieq 'lpc:.') `
+        -WindowsDomainAuth ($auth -eq 'windows-domain') -WindowsDomain $windowsDomain -ModulePath $ModulePath `
         -TrustServerCertificate ([bool]$TrustServerCertificate) -ApplicationName 'mssqldump profile verification' -ProfileConnection
     try {
         $session.Connection.Dispose()

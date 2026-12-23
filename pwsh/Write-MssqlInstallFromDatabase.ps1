@@ -16,6 +16,8 @@ applying the generated Install.sql to a prepared, empty target database.
 param(
     [Parameter(Mandatory, ParameterSetName = 'Server')][ValidateNotNullOrEmpty()][string]$Server,
     [Parameter(ParameterSetName = 'Server')][PSCredential]$Credential,
+    [Parameter(ParameterSetName = 'Server')][Parameter(ParameterSetName = 'Profile')][switch]$WindowsDomainAuth,
+    [Parameter(ParameterSetName = 'Server')][Parameter(ParameterSetName = 'Profile')][string]$Domain,
     [Parameter(Mandatory, ParameterSetName = 'Local')][switch]$LocalWindowsAuth,
     [Parameter(Mandatory, ParameterSetName = 'Server')]
     [Parameter(Mandatory, ParameterSetName = 'Local')]
