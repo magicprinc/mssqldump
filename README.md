@@ -81,11 +81,30 @@ On success, the exporter returns `Path`, `Install`, and `WarningsReport`. If the
 
 Each package also contains `database.settings`, a JSON metadata file with the source database `collation`, `compatibility_level`, and `filegroups` (`name` and `type`). It is informational: `Install.sql` does not include or apply these settings during restore.
 
-Validate a package without connecting to SQL Server:
+Validate a package without connecting to SQL Server.
+
+Python (from the repository checkout):
 
 ```powershell
 python py/mssqldump validate-package './Orders-schema'
+# Explicit SqlServer module path when it is not in the standard module directories:
+python py/mssqldump validate-package './Orders-schema' `
+    -ModulePath 'C:\UTIL\mssql\SqlServer\22.4.5.1\SqlServer.psd1'
+```
+
+After installing the Python package with a console entry point:
+
+```powershell
+mssqldump validate-package './Orders-schema'
+mssqldump validate-package './Orders-schema' --module-path './SqlServer.psd1'
+```
+
+PowerShell (from the repository checkout):
+
+```powershell
 ./pwsh/Test-MssqlDumpPackage.ps1 -Path './Orders-schema'
+./pwsh/Test-MssqlDumpPackage.ps1 -Path './Orders-schema' `
+    -ModulePath 'C:\UTIL\mssql\SqlServer\22.4.5.1\SqlServer.psd1'
 ```
 
 The validator checks that every `:r` include stays inside the package and exists, every `.sql`/`.sql.defer` file is included exactly once, `database.settings` has the expected shape, and the expanded SQL parses with ScriptDom. It does not apply database settings or deploy anything.

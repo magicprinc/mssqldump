@@ -47,6 +47,13 @@ python py/mssqldump encrypt-password 'secret'
 
 # Validate package includes, database.settings and SQL syntax without a server
 python py/mssqldump validate-package './Orders-schema'
+python py/mssqldump validate-package './Orders-schema' `
+    -ModulePath 'C:\UTIL\mssql\SqlServer\22.4.5.1\SqlServer.psd1'
+
+# PowerShell validator from the repository checkout
+./pwsh/Test-MssqlDumpPackage.ps1 -Path './Orders-schema'
+./pwsh/Test-MssqlDumpPackage.ps1 -Path './Orders-schema' `
+    -ModulePath 'C:\UTIL\mssql\SqlServer\22.4.5.1\SqlServer.psd1'
 ```
 
 Every package includes `database.settings` with source `collation`, `compatibility_level`, and `filegroups` (`name`/`type`). It is metadata only and is not applied by `Install.sql`.
