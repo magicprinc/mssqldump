@@ -15,6 +15,11 @@ BeforeAll {
         param()
         throw 'Unexpected real registry access.'
     }
+    function Get-Secret {
+        [CmdletBinding()]
+        param([string]$Name, [string]$Vault)
+        throw 'Unexpected real secret access.'
+    }
 }
 
 Describe 'MSSQL connection profiles' {
