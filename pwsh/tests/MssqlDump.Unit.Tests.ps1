@@ -381,6 +381,90 @@ GO
         Test-Path -LiteralPath (Join-Path $dump 'table/dbo.Child.Table.properties.sql') | Should -BeFalse
     }
 
+    It 'keeps ADD COLUMN nullability and spatial CHECK in main' {
+        $dump = Join-Path $TestDrive 'column-nullability-spatial-check'
+        $file = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.Items.Table.sql' -Sql @'
+CREATE TABLE dbo.Items (Id int NOT NULL, Location geometry NOT NULL);
+GO
+ALTER TABLE dbo.Items ADD Name nvarchar(50) NULL;
+GO
+ALTER TABLE dbo.Items ADD Code nvarchar(20) NOT NULL;
+GO
+ALTER TABLE dbo.Items WITH CHECK ADD CONSTRAINT CK_Items_Location CHECK (Location.STIsValid() = 1);
+GO
+ALTER TABLE dbo.Items CHECK CONSTRAINT CK_Items_Location;
+GO
+'@
+        $null = Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'Fixture'
+        $main = [IO.File]::ReadAllText($file)
+        $main | Should -Match 'ADD Name nvarchar\(50\) NULL'
+        $main | Should -Match 'ADD Code nvarchar\(20\) NOT NULL'
+        $main.IndexOf('CK_Items_Location CHECK') | Should -BeLessThan $main.IndexOf('CHECK CONSTRAINT CK_Items_Location')
+        Test-Path -LiteralPath "$file.defer" | Should -BeFalse
+    }
+
+    It 'defers standalone sequence defaults and rejects a later inline sequence' {
+        $sequence = 'CREATE SEQUENCE dbo.Seq AS int START WITH 1 INCREMENT BY 1;'
+        $table = @'
+CREATE TABLE dbo.Items (Id int NOT NULL DEFAULT (NEXT VALUE FOR dbo.Seq));
+GO
+ALTER TABLE dbo.Items ADD CONSTRAINT DF_Items DEFAULT (NEXT VALUE FOR dbo.Seq) FOR Id;
+GO
+'@
+        $dump = Join-Path $TestDrive 'sequence-earlier'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'seq/dbo.Seq.Sequence.sql' -Sql $sequence
+        $file = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.Items.Table.sql' -Sql $table
+        $null = Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'Fixture'
+        $main = [IO.File]::ReadAllText($file)
+        $defer = [IO.File]::ReadAllText("$file.defer")
+        $main | Should -Match 'DEFAULT \(NEXT VALUE FOR dbo\.Seq\)'
+        $main | Should -Not -Match 'DF_Items'
+        $defer | Should -Match 'DF_Items'
+
+        $dump = Join-Path $TestDrive 'sequence-later'
+        $script:fixtureObjects = [Collections.Generic.List[object]]::new()
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.Items.Table.sql' -Sql $table
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'seq/dbo.Seq.Sequence.sql' -Sql $sequence
+        { Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'Fixture' } | Should -Throw '*depends on dbo.Seq*'
+        Test-Path -LiteralPath (Join-Path $dump 'Install.sql') | Should -BeFalse
+    }
+
+    It 'validates deferred XML index property owner and kind' {
+        $valid = @'
+CREATE TABLE dbo.Items (Id int NOT NULL PRIMARY KEY, Payload xml NOT NULL);
+GO
+CREATE PRIMARY XML INDEX IX_Xml ON dbo.Items (Payload);
+GO
+EXEC sys.sp_addextendedproperty @name=N'MS_Description', @value=N'XML index',
+ @level0type=N'SCHEMA', @level0name=N'dbo', @level1type=N'TABLE', @level1name=N'Items',
+ @level2type=N'INDEX', @level2name=N'IX_Xml';
+GO
+'@
+        $dump = Join-Path $TestDrive 'xml-index-property'
+        $file = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.Items.Table.sql' -Sql $valid
+        $null = Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'Fixture'
+        [IO.File]::ReadAllText("$file.defer") | Should -Match 'IX_Xml'
+
+        $dump = Join-Path $TestDrive 'xml-index-wrong-owner'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.Items.Table.sql' -Sql ($valid.Replace("@level1name=N'Items'", "@level1name=N'Other'"))
+        { Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'Fixture' } | Should -Throw '*deferred extended property targets another table*'
+        Test-Path -LiteralPath (Join-Path $dump 'Install.sql') | Should -BeFalse
+    }
+
+    It 'requires Full-Text key and target to belong to the owning table' {
+        $dump = Join-Path $TestDrive 'fulltext-owner'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.Documents.Table.sql' -Sql @'
+CREATE TABLE dbo.Documents (Id int NOT NULL, Body nvarchar(200) NOT NULL);
+GO
+CREATE INDEX IX_Docs ON other.Documents (Id);
+GO
+CREATE FULLTEXT INDEX ON dbo.Documents (Body LANGUAGE 1033) KEY INDEX IX_Docs ON TestCatalog;
+GO
+'@
+        { Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'Fixture' } | Should -Throw '*targets another table*'
+        Test-Path -LiteralPath (Join-Path $dump 'Install.sql') | Should -BeFalse
+    }
+
     It 'rejects a mixed table batch before publishing files' {
         $dump = Join-Path $TestDrive 'mixed-table-batch'
         $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.Parent.Table.sql' -Sql 'CREATE TABLE dbo.Parent (Id int NOT NULL);'

@@ -1183,3 +1183,152 @@ class TestTableDeferLayout:
         assert "TRIGGER" not in main
         assert defer.index("CREATE TRIGGER dbo.TrItems") < defer.index("ALTER TRIGGER dbo.TrItems")
         assert "CREATE OR ALTER TRIGGER dbo.TrItems2" in defer
+
+    def test_add_column_nullability_and_spatial_check_route_to_main(self, tmp_path: Path) -> None:
+        objects: list[SourceObject] = []
+        dump = tmp_path / "column-nullability-spatial-check"
+        add_test_source_object(
+            objects,
+            dump,
+            "table/dbo.Items.Table.sql",
+            """CREATE TABLE dbo.Items (Id int NOT NULL, Location geometry NOT NULL);
+GO
+ALTER TABLE dbo.Items ADD Name nvarchar(50) NULL;
+GO
+ALTER TABLE dbo.Items ADD Code nvarchar(20) NOT NULL;
+GO
+ALTER TABLE dbo.Items WITH CHECK ADD CONSTRAINT CK_Items_Location CHECK (Location.STIsValid() = 1);
+GO
+ALTER TABLE dbo.Items CHECK CONSTRAINT CK_Items_Location;
+GO
+""",
+        )
+        write_test_install(objects, dump, source_database="Fixture")
+        main = (dump / "table/dbo.Items.Table.sql").read_text(encoding="utf-8")
+        assert "ADD Name nvarchar(50) NULL" in main
+        assert "ADD Code nvarchar(20) NOT NULL" in main
+        assert main.index("CK_Items_Location CHECK") < main.index(
+            "CHECK CONSTRAINT CK_Items_Location"
+        )
+        assert not (dump / "table/dbo.Items.Table.sql.defer").exists()
+
+    def test_sequence_defaults_defer_or_require_earlier_sequence(self, tmp_path: Path) -> None:
+        sequence = "CREATE SEQUENCE dbo.Seq AS int START WITH 1 INCREMENT BY 1;"
+        table = """CREATE TABLE dbo.Items (Id int NOT NULL DEFAULT (NEXT VALUE FOR dbo.Seq));
+GO
+ALTER TABLE dbo.Items ADD CONSTRAINT DF_Items DEFAULT (NEXT VALUE FOR dbo.Seq) FOR Id;
+GO
+"""
+        objects: list[SourceObject] = []
+        dump = tmp_path / "sequence-earlier"
+        add_test_source_object(objects, dump, "seq/dbo.Seq.Sequence.sql", sequence)
+        add_test_source_object(objects, dump, "table/dbo.Items.Table.sql", table)
+        write_test_install(objects, dump, source_database="Fixture")
+        main = (dump / "table/dbo.Items.Table.sql").read_text(encoding="utf-8")
+        defer = (dump / "table/dbo.Items.Table.sql.defer").read_text(encoding="utf-8")
+        assert "DEFAULT (NEXT VALUE FOR dbo.Seq)" in main
+        assert "DF_Items" not in main and "DF_Items" in defer
+
+        objects = []
+        dump = tmp_path / "sequence-later"
+        add_test_source_object(objects, dump, "table/dbo.Items.Table.sql", table)
+        add_test_source_object(objects, dump, "seq/dbo.Seq.Sequence.sql", sequence)
+        with pytest.raises(MssqlDumpError, match=r"depends on dbo\.Seq"):
+            write_test_install(objects, dump, source_database="Fixture")
+        assert not (dump / "Install.sql").exists()
+
+    def test_property_on_xml_index_validates_kind_and_owner(self, tmp_path: Path) -> None:
+        valid = """CREATE TABLE dbo.Items (Id int NOT NULL PRIMARY KEY, Payload xml NOT NULL);
+GO
+CREATE PRIMARY XML INDEX IX_Xml ON dbo.Items (Payload);
+GO
+EXEC sys.sp_addextendedproperty @name=N'MS_Description', @value=N'XML index',
+ @level0type=N'SCHEMA', @level0name=N'dbo', @level1type=N'TABLE', @level1name=N'Items',
+ @level2type=N'INDEX', @level2name=N'IX_Xml';
+GO
+"""
+        objects: list[SourceObject] = []
+        dump = tmp_path / "xml-index-property"
+        add_test_source_object(objects, dump, "table/dbo.Items.Table.sql", valid)
+        write_test_install(objects, dump, source_database="Fixture")
+        assert "IX_Xml" in (dump / "table/dbo.Items.Table.sql.defer").read_text(encoding="utf-8")
+
+        objects = []
+        dump = tmp_path / "xml-index-wrong-owner"
+        add_test_source_object(
+            objects,
+            dump,
+            "table/dbo.Items.Table.sql",
+            valid.replace("@level1name=N'Items'", "@level1name=N'Other'"),
+        )
+        with pytest.raises(
+            MssqlDumpError, match="deferred extended property targets another table"
+        ):
+            write_test_install(objects, dump, source_database="Fixture")
+        assert not (dump / "Install.sql").exists()
+
+    def test_fulltext_key_and_target_must_belong_to_owning_table(self, tmp_path: Path) -> None:
+        objects: list[SourceObject] = []
+        dump = tmp_path / "fulltext-owner"
+        add_test_source_object(
+            objects,
+            dump,
+            "table/dbo.Documents.Table.sql",
+            """CREATE TABLE dbo.Documents (Id int NOT NULL, Body nvarchar(200) NOT NULL);
+GO
+CREATE INDEX IX_Docs ON other.Documents (Id);
+GO
+CREATE FULLTEXT INDEX ON dbo.Documents (Body LANGUAGE 1033) KEY INDEX IX_Docs ON TestCatalog;
+GO
+""",
+        )
+        with pytest.raises(MssqlDumpError, match=r"targets another table|KEY INDEX"):
+            write_test_install(objects, dump, source_database="Fixture")
+        assert not (dump / "Install.sql").exists()
+
+        objects = []
+        dump = tmp_path / "fulltext-wrong-target"
+        add_test_source_object(
+            objects,
+            dump,
+            "table/dbo.Documents.Table.sql",
+            """CREATE TABLE dbo.Documents (Id int NOT NULL PRIMARY KEY, Body nvarchar(200) NOT NULL);
+GO
+CREATE FULLTEXT INDEX ON other.Documents (Body LANGUAGE 1033) KEY INDEX PK_Documents ON TestCatalog;
+GO
+""",
+        )
+        with pytest.raises(MssqlDumpError, match="targets another table"):
+            write_test_install(objects, dump, source_database="Fixture")
+        assert not (dump / "Install.sql").exists()
+
+    def test_case_sensitive_prerequisite_lookup_keeps_distinct_names(self, tmp_path: Path) -> None:
+        objects: list[SourceObject] = []
+        dump = tmp_path / "case-sensitive-prerequisite"
+        add_test_source_object(
+            objects,
+            dump,
+            "table/dbo.Items.Table.sql",
+            "CREATE TABLE dbo.Items (Id int NOT NULL, Computed AS (dbo.ItemAllowed(Id)));",
+        )
+        add_test_source_object(
+            objects,
+            dump,
+            "udf/dbo.ItemAllowed.UserDefinedFunction.sql",
+            "CREATE FUNCTION dbo.ItemAllowed(@Id int) RETURNS int AS BEGIN RETURN @Id; END;",
+        )
+        add_test_source_object(
+            objects,
+            dump,
+            "udf/dbo.itemallowed.UserDefinedFunction.sql",
+            "CREATE FUNCTION dbo.itemallowed(@Id int) RETURNS int AS BEGIN RETURN @Id; END;",
+        )
+        context = DiagnosticContext(identifier_comparer=_scriptdom_ordinal())
+        with pytest.raises(MssqlDumpError, match=r"depends on dbo\.ItemAllowed"):
+            write_test_install(
+                objects,
+                dump,
+                source_database="Fixture",
+                diagnostic_context=context,
+            )
+        assert not (dump / "Install.sql").exists()

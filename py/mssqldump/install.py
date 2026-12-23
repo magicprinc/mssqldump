@@ -340,6 +340,7 @@ class AstInfo:
     joins: list[Any] = field(default_factory=list)
     remote: list[str] = field(default_factory=list)
     insert_executions: list[Any] = field(default_factory=list)
+    sequences: list[Any] = field(default_factory=list)
 
 
 def _child_properties(node: Any) -> list[tuple[str, bool]]:
@@ -410,6 +411,8 @@ def collect_ast(fragment: Any, info: AstInfo | None = None) -> AstInfo:
             info.remote.append("OPENROWSET BULK file; review outside this database")
         elif isinstance(node, sd.ExecuteInsertSource):
             info.insert_executions.append(node)
+        elif isinstance(node, sd.NextValueForExpression):
+            info.sequences.append(node.SequenceName)
         for name, is_list in _child_properties(node):
             value = getattr(node, name, None)
             if value is None:
@@ -987,6 +990,9 @@ class _DeclaredName:
     key: str
     name: str
     step: InstallStep
+    scope: str = ""
+    schema: str = ""
+    base: str = ""
 
 
 def _add_declared_name(
@@ -1024,6 +1030,8 @@ def _add_declared_name(
             continue
         if kind.lower() == "createschemastatement":
             scope = "schema"
+            declared_schema = ""
+            base_value = str(name.Value)
             qualified = "[" + name.Value.replace("]", "]]") + "]"
             if name.Value.lower() == "dbo" and name.Value != "dbo":
                 step.issues.add(
@@ -1045,6 +1053,8 @@ def _add_declared_name(
             if not schema:
                 schema = default_schema or "dbo"
             base_identifier = name.BaseIdentifier
+            declared_schema = str(schema)
+            base_value = str(base_identifier.Value)
             qualified = (
                 "["
                 + schema.replace("]", "]]")
@@ -1052,7 +1062,16 @@ def _add_declared_name(
                 + base_identifier.Value.replace("]", "]]")
                 + "]"
             )
-        names.append(_DeclaredName(scope + qualified.upper(), qualified, step))
+        names.append(
+            _DeclaredName(
+                scope + qualified.upper(),
+                qualified,
+                step,
+                scope=scope,
+                schema=declared_schema,
+                base=base_value,
+            )
+        )
 
 
 def _case_distinct_name_warnings(
@@ -1099,7 +1118,7 @@ def _has_external_function_reference(
         if folded_columns and len(identifiers) == 1 and identifiers[0].casefold() in folded_columns:
             continue
         return True
-    return False
+    return bool(info.sequences)
 
 
 def _constraint_definition_phase(
@@ -1118,7 +1137,7 @@ def _constraint_definition_phase(
         return (
             "defer" if _has_external_function_reference(constraint, column_names) else "main"
         ), False
-    if kind == "UniqueConstraintDefinition":
+    if kind in {"UniqueConstraintDefinition", "NullableConstraintDefinition"}:
         return "main", False
     return "defer", False
 
@@ -1129,10 +1148,9 @@ def _constraint_name(constraint: Any) -> str | None:
     return str(value) if value else None
 
 
-def _table_constraint_entries(ast: Any, sd: Any) -> list[dict[str, Any]]:
-    statements = _all_statements(ast)
+def _table_column_names(ast: Any, sd: Any) -> set[str]:
     column_names: set[str] = set()
-    for statement in statements:
+    for statement in _all_statements(ast):
         definition = getattr(statement, "Definition", None)
         if definition is not None and isinstance(
             statement,
@@ -1140,6 +1158,12 @@ def _table_constraint_entries(ast: Any, sd: Any) -> list[dict[str, Any]]:
         ):
             for column in definition.ColumnDefinitions:
                 column_names.add(column.ColumnIdentifier.Value)
+    return column_names
+
+
+def _table_constraint_entries(ast: Any, sd: Any) -> list[dict[str, Any]]:
+    statements = _all_statements(ast)
+    column_names = _table_column_names(ast, sd)
     entries: list[dict[str, Any]] = []
     for statement in statements:
         candidates: list[tuple[Any, bool]] = []
@@ -1149,12 +1173,16 @@ def _table_constraint_entries(ast: Any, sd: Any) -> list[dict[str, Any]]:
             )
             for column in statement.Definition.ColumnDefinitions:
                 candidates.extend((constraint, True) for constraint in column.Constraints)
+                if column.DefaultConstraint is not None:
+                    candidates.append((column.DefaultConstraint, True))
         elif isinstance(statement, sd.AlterTableAddTableElementStatement):
             definition = statement.Definition
             if definition is not None:
                 candidates.extend((constraint, False) for constraint in definition.TableConstraints)
                 for column in definition.ColumnDefinitions:
                     candidates.extend((constraint, True) for constraint in column.Constraints)
+                    if column.DefaultConstraint is not None:
+                        candidates.append((column.DefaultConstraint, True))
         for constraint, physically_main in candidates:
             name = _constraint_name(constraint)
             phase, eligible = _constraint_definition_phase(constraint, column_names)
@@ -1275,6 +1303,7 @@ def _table_statement_groups(
     comparer: Any,
     table_schema: str,
     table_name: str,
+    column_names: set[str] | None = None,
 ) -> set[str]:
     kind = statement.GetType().Name
     if kind == "PredicateSetStatement":
@@ -1303,12 +1332,17 @@ def _table_statement_groups(
             if len(definition.ColumnDefinitions):
                 groups.add("main")
             for column in definition.ColumnDefinitions:
-                for constraint in column.Constraints:
-                    phase, _ = _constraint_definition_phase(constraint)
-                    if phase == "defer":
+                column_constraints = list(column.Constraints)
+                if column.DefaultConstraint is not None:
+                    column_constraints.append(column.DefaultConstraint)
+                for constraint in column_constraints:
+                    if constraint.GetType().Name in {
+                        "ForeignKeyConstraintDefinition",
+                        "GraphConnectionConstraintDefinition",
+                    }:
                         groups.add("defer")
             for constraint in definition.TableConstraints:
-                phase, _ = _constraint_definition_phase(constraint)
+                phase, _ = _constraint_definition_phase(constraint, column_names)
                 groups.add(phase)
         return groups or {"main"}
     if kind == "AlterTableConstraintModificationStatement":
@@ -1369,6 +1403,8 @@ def _declared_child_names(statement: Any, sd: Any) -> list[tuple[str, str]]:
         constraints = list(statement.Definition.TableConstraints)
         for column in statement.Definition.ColumnDefinitions:
             constraints.extend(column.Constraints)
+            if column.DefaultConstraint is not None:
+                constraints.append(column.DefaultConstraint)
         for constraint in constraints:
             name = _constraint_name(constraint)
             if name:
@@ -1381,6 +1417,8 @@ def _declared_child_names(statement: Any, sd: Any) -> list[tuple[str, str]]:
         constraints = list(statement.Definition.TableConstraints)
         for column in statement.Definition.ColumnDefinitions:
             constraints.extend(column.Constraints)
+            if column.DefaultConstraint is not None:
+                constraints.append(column.DefaultConstraint)
         for constraint in constraints:
             name = _constraint_name(constraint)
             if name:
@@ -1428,6 +1466,8 @@ def _validate_table_plan(
                 constraints = list(statement.Definition.TableConstraints)
                 for column in statement.Definition.ColumnDefinitions:
                     constraints.extend(column.Constraints)
+                    if column.DefaultConstraint is not None:
+                        constraints.append(column.DefaultConstraint)
                 for constraint in constraints:
                     name = _constraint_name(constraint)
                     if name:
@@ -1450,6 +1490,8 @@ def _validate_table_plan(
                     constraints = list(definition.TableConstraints)
                     for column in definition.ColumnDefinitions:
                         constraints.extend(column.Constraints)
+                        if column.DefaultConstraint is not None:
+                            constraints.append(column.DefaultConstraint)
                     for constraint in constraints:
                         name = _constraint_name(constraint)
                         if not name:
@@ -1465,12 +1507,14 @@ def _validate_table_plan(
             elif isinstance(statement, sd.CreateIndexStatement):
                 name = getattr(getattr(statement, "Name", None), "Value", None)
                 on_name = getattr(getattr(statement, "OnName", None), "Identifiers", None)
-                on_table = (
-                    on_name[len(on_name) - 1].Value
-                    if on_name is not None and len(on_name)
-                    else table_name
-                )
-                if name and _compare_names(comparer, on_table, table_name) == 0:
+                on_ids = [identifier.Value for identifier in on_name] if on_name is not None else []
+                on_table = on_ids[-1] if on_ids else table_name
+                on_schema = on_ids[-2] if len(on_ids) > 1 else table_schema
+                if (
+                    name
+                    and _compare_names(comparer, on_table, table_name) == 0
+                    and (not table_schema or _compare_names(comparer, on_schema, table_schema) == 0)
+                ):
                     if batch.group == "main":
                         main_index_events.append((batch_index, statement_index, str(name)))
                         main_children.append(("INDEX", str(name)))
@@ -1506,6 +1550,25 @@ def _validate_table_plan(
     for batch_index, statement_index, statement in fts_events:
         kind = statement.GetType().Name
         if kind == "CreateFullTextIndexStatement":
+            on_name = getattr(statement, "OnName", None)
+            identifiers = (
+                [identifier.Value for identifier in on_name.Identifiers] if on_name else []
+            )
+            if (
+                identifiers
+                and table_name
+                and (
+                    _compare_names(comparer, identifiers[-1], table_name) != 0
+                    or (
+                        len(identifiers) > 1
+                        and table_schema
+                        and _compare_names(comparer, identifiers[-2], table_schema) != 0
+                    )
+                )
+            ):
+                raise MssqlDumpError(
+                    f"Table {table_schema}.{table_name}: CREATE FULLTEXT INDEX targets another table.",
+                )
             key_name = getattr(getattr(statement, "KeyIndexName", None), "Value", None)
             if not key_name:
                 raise MssqlDumpError(
@@ -1583,6 +1646,20 @@ def _validate_table_plan(
                     f"not-yet-created column {level2_name!r}.",
                 )
         else:
+            if (
+                level1_type != "TABLE"
+                or not table_name
+                or _compare_names(comparer, level1_name, table_name) != 0
+                or (
+                    levels.get("@level0type", "").strip().upper() == "SCHEMA"
+                    and table_schema
+                    and "@level0name" in levels
+                    and _compare_names(comparer, levels["@level0name"], table_schema) != 0
+                )
+            ):
+                raise MssqlDumpError(
+                    f"Table {table_schema}.{table_name}: deferred extended property targets another table.",
+                )
             if level2_type not in {"CONSTRAINT", "INDEX", "TRIGGER"} or not level2_name:
                 raise MssqlDumpError(
                     f"Table {table_schema}.{table_name}: deferred extended property target "
@@ -1681,9 +1758,11 @@ def write_mssql_install(
         table_schema = schema
         table_name = ""
         table_entries: list[dict[str, Any]] = []
+        table_column_names: set[str] = set()
         if folder == "table":
             table_schema, table_name = _table_identity(ast, sd, schema)
             table_entries = _table_constraint_entries(ast, sd)
+            table_column_names = _table_column_names(ast, sd)
         for span in get_mssql_batch_span(sql, ast):
             batch = span.ast
             statements = list(batch.Statements)
@@ -1735,6 +1814,7 @@ def write_mssql_install(
                             identifier_comparer,
                             table_schema,
                             table_name,
+                            table_column_names,
                         ),
                     )
                 groups.discard("set")
@@ -1919,11 +1999,15 @@ def write_mssql_install(
     for step, parts in table_column_refs:
         if len(parts) < 2:
             continue
-        schema_part = parts[-2].replace("]", "]]")
-        object_part = parts[-1].replace("]", "]]")
-        suffix = f"[{schema_part}].[{object_part}]".upper()
-        keys = {"object" + suffix, "type" + suffix}
-        matches = [entry for entry in declared_names if entry.key in keys]
+        schema_part = parts[-2]
+        object_part = parts[-1]
+        matches = [
+            entry
+            for entry in declared_names
+            if entry.scope in {"object", "type"}
+            and _compare_names(identifier_comparer, entry.schema, schema_part) == 0
+            and _compare_names(identifier_comparer, entry.base, object_part) == 0
+        ]
         if matches and not any(
             entry.step.phase == "main" and entry.step.source_rank < step.source_rank
             for entry in matches
