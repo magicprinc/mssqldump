@@ -746,7 +746,7 @@ WHERE i.object_id IN (OBJECT_ID(N'dbo.GraphAfterAlter'), OBJECT_ID(N'dbo.GraphAf
     }
     Test-E2ESecurityExport -ExportArgs $exportArgs
     & $exporter @exportArgs | Out-Null
-    $validator = Join-Path $PSScriptRoot 'Test-MssqlDumpPackage.ps1'
+    $validator = Join-Path $root 'pwsh/Test-MssqlDumpPackage.ps1'
     $validatorArgs = @{ Path = $exportArgs.OutputDirectory }
     if ($ModulePath) { $validatorArgs.ModulePath = $ModulePath }
     $null = & $validator @validatorArgs
