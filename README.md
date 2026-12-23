@@ -49,6 +49,8 @@ For a database list or a PowerShell credential object, call `pwsh/Export-MssqlDu
 
 ### Use another Windows account
 
+Domain authentication uses the current Windows identity by default. The next choice is a profile that explicitly says `auth: windows-domain`; the last option is passing all connection parameters on the command line.
+
 Use `-WindowsDomainAuth` with a Windows `PSCredential` to authenticate to SQL Server through a domain account on Windows. Use `DOMAIN\user` or `user@domain` as the credential name, or pass an explicit NetBIOS domain with `-Domain` when the user name is unqualified. The exporter impersonates that account only while opening the SQL connection and reverts it immediately.
 
 ```powershell
@@ -95,17 +97,42 @@ Run the wizard from the project folder. It checks the connection and schema acce
 ./pwsh/Write-MssqlInstallFromDatabase.ps1 -Profile Orders -OutputDirectory './Orders-install'
 ```
 
-Choose `windows` to use your current Windows identity, `windows-domain` for a named domain Windows account, or `sql` for a SQL login. Enter `lpc:.` for the default local SQL Server instance. For `windows-domain` and SQL logins, install and register a local SecretStore first. Reuse an existing registration if you have one.
+Choose `windows` to use your current Windows identity, `windows-domain` for a named domain Windows account, or `sql` for a SQL login. Enter `lpc:.` for the default local SQL Server instance.
+
+The wizard saves connection settings and encrypted passwords to `$HOME/.config/fink/mssqldump/credentials.json`. `windows-domain` and `sql` profiles store `user` and `password_encrypted`; `windows-domain` also accepts an optional `domain`. The password is encrypted with a key embedded in the exporter. This prevents someone who accidentally sees the JSON from reading the password; it is not strong protection against someone who has the source code and the file. Profiles no longer use PowerShell SecretStore vaults, and the Python implementation does not call PowerShell for credentials.
+
+Encrypt a password separately and copy the printed hex into `password_encrypted`:
 
 ```powershell
-Install-Module Microsoft.PowerShell.SecretManagement -RequiredVersion 1.1.2 -Scope CurrentUser
-Install-Module Microsoft.PowerShell.SecretStore -RequiredVersion 1.0.6 -Scope CurrentUser
-Register-SecretVault -Name MssqlDumpLocal -ModuleName Microsoft.PowerShell.SecretStore
+python py/mssqldump encrypt-password
+python py/mssqldump encrypt-password 'secret'
+./pwsh/Encrypt-MssqlDumpPassword.ps1
+./pwsh/Encrypt-MssqlDumpPassword.ps1 -Password 'secret'
 ```
 
-Enter the registration name in the wizard. It saves connection settings to `$HOME/.config/fink/mssqldump/credentials.json` and stores credentials for `windows-domain` and `sql` profiles in SecretStore. For `windows-domain`, give a `DOMAIN\user` or `user@domain` name, or provide the NetBIOS domain separately. Keep the config in a directory you control. If needed, use `-Database` to override the database saved in the profile.
+Prefer the prompt form: a password passed on the command line can remain in shell history or be visible in process listings.
 
-Existing named JSON entries with `type: mssql`, `host`, `port`, `user` and `password` also work from the same file. By default these legacy entries use SQL authentication. Add `"domain": "CONTOSO"` to use the `user` and `password` as a Windows domain account, or override an existing legacy entry on the command line with `-Profile Prod -WindowsDomainAuth -Domain CONTOSO`; the profile is not modified. Pass `-Database` for legacy entries. The wizard adds new profiles in the SecretStore or Windows format. For a test server with an untrusted certificate, pass `-TrustServerCertificate` on each command that connects.
+Example profile entries:
+
+```json
+{
+  "ProdDomain": {
+    "server": "tcp:sql.example.com,1433",
+    "database": "Orders",
+    "auth": "windows-domain",
+    "domain": "CONTOSO",
+    "user": "CONTOSO\\alice",
+    "password_encrypted": "<hex>"
+  },
+  "Local": {
+    "server": "lpc:.",
+    "database": "Orders",
+    "auth": "windows"
+  }
+}
+```
+
+Entries from older builds that use `vault`/`secret` are rejected. Replace them in place with `user` and `password_encrypted` (and `domain` for `windows-domain`), or remove the entry and run the wizard again under the same name. Existing named JSON entries with `type: mssql`, `host`, `port`, `user` and `password` also work from the same file. They can use `password_encrypted` instead of `password`. By default these legacy entries use SQL authentication. Add `"domain": "CONTOSO"` to use the credentials as a Windows domain account, or override an existing legacy entry on the command line with `-Profile Prod -WindowsDomainAuth -Domain CONTOSO`; the profile is not modified. Pass `-Database` for legacy entries. For a test server with an untrusted certificate, pass `-TrustServerCertificate` on each command that connects.
 
 ## Install in an empty database
 
@@ -145,8 +172,6 @@ Put [Gitleaks](https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1) on `PA
 This runs static checks and Pester unit tests. GitHub Actions also runs a round trip with the [synthetic schema](pwsh/tests/Fixture.sql) on SQL Server Developer. It checks both installers against the source catalog and compares both re-exports with the original SQL files. The test instance needs In-Memory OLTP, and the fixture exercises Full-Text when it is installed. To run the same round trip against a disposable test instance, use `./pwsh/build.ps1 -Integration -Server <server>` and give it the credentials of that instance if needed.
 
 CI also compares the first export byte for byte with the [reference SQL files](pwsh/tests/ExpectedExport). See [how to reproduce the reference](pwsh/tests/README.md).
-
-The separate profile round trip is in pwsh/tests/Invoke-ProfileE2E.ps1. Run it in a fresh disposable Linux PowerShell container sharing the network of a disposable SQL Server container. Pass the test server password through MSSQL_SA_PASSWORD and remove both containers afterwards.
 
 ## Friends of the project
 

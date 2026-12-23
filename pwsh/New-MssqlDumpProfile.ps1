@@ -6,7 +6,8 @@ Adds and verifies a named SQL Server connection profile.
 .DESCRIPTION
 Run before using -Profile on either export command. The wizard asks for the
 connection details and verifies schema access before saving the profile.
-SQL credentials go in a registered local Microsoft SecretStore vault.
+Passwords for sql and windows-domain profiles are stored encrypted in
+credentials.json.
 .EXAMPLE
 ./New-MssqlDumpProfile.ps1
 #>
@@ -46,9 +47,9 @@ if ($auth -in 'windows', 'windows-domain' -and !$IsWindows) {
 $entry = @{ server = $serverName; database = $databaseName; auth = $auth.ToLowerInvariant() }
 $credential = $null
 $windowsDomain = ''
+$userName = ''
+$plainPassword = ''
 if ($auth -in 'sql', 'windows-domain') {
-    $vaultName = Read-Host 'Local SecretStore registration name'
-    Assert-MssqlProfileVault $vaultName
     if ($auth -eq 'windows-domain') {
         $windowsDomain = Read-Host 'Windows domain (optional if user is DOMAIN\user or user@domain)'
         if (![string]::IsNullOrWhiteSpace($windowsDomain)) { $entry.domain = $windowsDomain }
@@ -70,12 +71,10 @@ if ($auth -in 'sql', 'windows-domain') {
             throw 'Enter a SQL password.'
         }
     }
+    $plainPassword = [Net.NetworkCredential]::new('', $password).Password
     $credential = [pscredential]::new($userName, $password)
-    $entry.vault = $vaultName
-    $entry.secret = 'mssqldump-profile-' + [guid]::NewGuid().ToString('N')
 }
 
-$secretCreated = $false
 try {
     $session = Open-MssqlSchemaConnection -Database $databaseName -Server $serverName -Credential $credential `
         -LocalWindowsAuth ($auth -eq 'windows' -and $serverName -ieq 'lpc:.') `
@@ -94,24 +93,11 @@ try {
     }
 
     if ($credential) {
-        try {
-            Set-Secret -Name $entry.secret -Vault $entry.vault -Secret $credential -NoClobber -WhatIf:$false -Confirm:$false -ErrorAction Stop
-            $secretCreated = $true
-        } catch {
-            throw 'Cannot save the credential. Check that the selected SecretStore is unlocked and writable.'
-        }
+        $entry.user = $userName
+        $entry.password_encrypted = ConvertTo-MssqlEncryptedPassword $plainPassword
     }
     $jsonEntry = [System.Text.Json.Nodes.JsonNode]::Parse(($entry | ConvertTo-Json -Compress))
     Add-MssqlProfile -Path $path -Name $name -Entry $jsonEntry
-} catch {
-    if ($secretCreated) {
-        try {
-            Remove-Secret -Name $entry.secret -Vault $entry.vault -WhatIf:$false -Confirm:$false -ErrorAction Stop
-        } catch {
-            Write-Warning 'The profile could not be saved and its unused SecretStore entry could not be removed.' -WarningAction Continue
-        }
-    }
-    throw
 } finally {
     if ($credential) {
         $credential.Password.Dispose()

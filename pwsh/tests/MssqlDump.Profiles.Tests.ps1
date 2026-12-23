@@ -10,18 +10,6 @@ Run through build.ps1. The tests supply temporary profiles and credentials.
 BeforeAll {
     $sourceRoot = Split-Path -Parent $PSScriptRoot
     . (Join-Path $sourceRoot 'MssqlDump.Profiles.ps1')
-    function Get-SecretVault {
-        [CmdletBinding()]
-        param()
-        throw 'Unexpected real registry access.'
-    }
-    function Get-Secret {
-        [CmdletBinding()]
-        param([string]$Name, [string]$Vault)
-        $null = $Name
-        $null = $Vault
-        throw 'Unexpected real secret access.'
-    }
 }
 
 Describe 'MSSQL connection profiles' {
@@ -65,14 +53,60 @@ Describe 'MSSQL connection profiles' {
         (Resolve-MssqlProfile -Path $script:profileFile -Name 'local' -Database 'Orders History').Database | Should -BeExactly 'Orders History'
     }
 
-    It 'rejects a foreign vault reference or a mixed legacy profile before resolving a vault' {
-        Mock Assert-MssqlProfileVault { throw 'Unexpected vault access.' }
-        $fixture = '{"foreign":{"server":"db.example.com","database":"Fixture","auth":"sql","vault":"Local","secret":"unrelated"},"mixed":{"type":"mssql","auth":"sql"}}'
+    It 'encrypts and decrypts passwords with the fixed test vector' {
+        $encrypted = ConvertTo-MssqlEncryptedPassword 'P@ss слово 123'
+        $encrypted.Length | Should -BeGreaterOrEqual 48
+        (ConvertFrom-MssqlEncryptedPassword $encrypted) | Should -BeExactly 'P@ss слово 123'
+        (ConvertFrom-MssqlEncryptedPassword '000102030405060708090a0b0c0d0e0fd3315e8ac477ff920dde38d4875bef78') |
+            Should -BeExactly 'fixture-password'
+        (ConvertFrom-MssqlEncryptedPassword '000102030405060708090a0b0c0d0e0f65c7662f31d5246fc66ec78a168116f486a99202a6fb1469058dd0a32f9d32d0d92d44') |
+            Should -BeExactly 'П@роль-测试-1234567890abcdef'
+        { ConvertTo-MssqlEncryptedPassword '' } | Should -Throw '*Password must not be empty*'
+        foreach ($bad in '', 'abc', 'zz', '00', ('0' * 32)) {
+            { ConvertFrom-MssqlEncryptedPassword $bad } | Should -Throw '*Invalid encrypted password*'
+        }
+    }
+
+    It 'resolves SQL and windows-domain profiles with encrypted passwords' {
+        $encrypted = ConvertTo-MssqlEncryptedPassword 'fixture-password'
+        $fixture = '{"sql":{"server":"tcp:sql.example.com,1433","database":"Orders","auth":"sql","user":"fixture-login","password_encrypted":"' + $encrypted + '"},"domain":{"server":"tcp:sql.example.com,1433","database":"Orders","auth":"windows-domain","domain":"EXAMPLE","user":"EXAMPLE\\fixture-user","password_encrypted":"' + $encrypted + '"}}'
         [IO.File]::WriteAllText($script:profileFile, $fixture)
 
-        { Resolve-MssqlProfile -Path $script:profileFile -Name 'foreign' } | Should -Throw '*credential reference*'
+        $sql = Resolve-MssqlProfile -Path $script:profileFile -Name 'sql'
+        $sql.Credential.UserName | Should -Be 'fixture-login'
+        ($sql.Credential.GetNetworkCredential().Password -ceq 'fixture-password') | Should -BeTrue
+        ($sql.LocalWindowsAuth) | Should -BeFalse
+        ($sql.ContainsKey('WindowsDomainAuth')) | Should -BeFalse
+
+        $domain = Resolve-MssqlProfile -Path $script:profileFile -Name 'domain'
+        $domain.Credential.UserName | Should -Be 'EXAMPLE\fixture-user'
+        ($domain.Credential.GetNetworkCredential().Password -ceq 'fixture-password') | Should -BeTrue
+        $domain.WindowsDomainAuth | Should -BeTrue
+        $domain.WindowsDomain | Should -Be 'EXAMPLE'
+        $domain.LocalWindowsAuth | Should -BeFalse
+    }
+
+    It 'reads a legacy profile with encrypted password and rejects both password fields' {
+        $encrypted = ConvertTo-MssqlEncryptedPassword 'fixture-password'
+        $fixture = '{"old":{"type":"mssql","host":"sql.example.com","port":1433,"user":"fixture-user","password_encrypted":"' + $encrypted + '"}}'
+        [IO.File]::WriteAllText($script:profileFile, $fixture)
+        $parameters = Resolve-MssqlProfile -Path $script:profileFile -Name 'old' -Database 'Fixture'
+        ($parameters.Credential.GetNetworkCredential().Password -ceq 'fixture-password') | Should -BeTrue
+
+        $both = '{"old":{"type":"mssql","host":"sql.example.com","port":1433,"user":"fixture-user","password":"plain","password_encrypted":"' + $encrypted + '"}}'
+        [IO.File]::WriteAllText($script:profileFile, $both)
+        { Resolve-MssqlProfile -Path $script:profileFile -Name 'old' -Database 'Fixture' } |
+            Should -Throw '*either password or password_encrypted*'
+    }
+
+    It 'rejects removed SecretStore fields, invalid encrypted passwords and mixed legacy profiles' {
+        $fixture = '{"removed":{"server":"db.example.com","database":"Fixture","auth":"sql","vault":"Local","secret":"unrelated"},"mixed":{"type":"mssql","auth":"sql"},"bad":{"server":"db.example.com","database":"Fixture","auth":"sql","user":"fixture-login","password_encrypted":"not-hex"},"upper":{"server":"db.example.com","database":"Fixture","auth":"SQL","user":"fixture-login","password_encrypted":"not-hex"}}'
+        [IO.File]::WriteAllText($script:profileFile, $fixture)
+
+        { Resolve-MssqlProfile -Path $script:profileFile -Name 'removed' } | Should -Throw '*Invalid MSSQL profile*'
         { Resolve-MssqlProfile -Path $script:profileFile -Name 'mixed' -Database 'Fixture' } | Should -Throw '*mixes legacy*'
-        Should -Invoke Assert-MssqlProfileVault -Times 0 -Exactly
+        { Resolve-MssqlProfile -Path $script:profileFile -Name 'bad' } | Should -Throw '*Invalid encrypted password*'
+        { Resolve-MssqlProfile -Path $script:profileFile -Name 'upper' } | Should -Throw '*Invalid MSSQL profile*'
     }
 
     It 'keeps values and types from existing records when adding a profile and refuses case-insensitive duplicates' {
@@ -106,27 +140,6 @@ Describe 'MSSQL connection profiles' {
 
         { Resolve-MssqlProfile -Path $script:profileFile -Name 'ambiguous' } |
             Should -Throw 'MSSQL profile not found or invalid in credentials.json.'
-    }
-
-    It 'rejects a credential reference with a trailing line break before loading the vault' {
-        Mock Assert-MssqlProfileVault { throw 'Unexpected vault access.' }
-        $fixture = '{"bad":{"server":"sql.example.com","database":"Fixture","auth":"sql","vault":"Local","secret":"mssqldump-profile-0123456789abcdef0123456789abcdef\n"}}'
-        [IO.File]::WriteAllText($script:profileFile, $fixture)
-
-        { Resolve-MssqlProfile -Path $script:profileFile -Name 'bad' } | Should -Throw '*credential reference*'
-        Should -Invoke Assert-MssqlProfileVault -Times 0 -Exactly
-    }
-
-    It 'rejects a matching vault name when only another registration uses SecretStore' {
-        Mock Import-Module {} -ParameterFilter { $Name -eq 'Microsoft.PowerShell.SecretManagement' }
-        Mock Get-SecretVault {
-            [pscustomobject]@{ Name = 'Local*'; ModuleName = 'UnrelatedVault'; ModulePath = 'unrelated' }
-            [pscustomobject]@{ Name = 'LocalOne'; ModuleName = 'Microsoft.PowerShell.SecretStore'; ModulePath = 'approved' }
-        }
-        Mock Get-Module { throw 'Unexpected vault module lookup.' } -ParameterFilter { $Name -contains 'approved' }
-
-        { Assert-MssqlProfileVault -Name 'Local*' } | Should -Throw '*exact vault name*'
-        Should -Invoke Get-Module -Times 0 -Exactly -ParameterFilter { $Name -contains 'approved' }
     }
 
     It 'coordinates concurrent profile additions for <Scenario>' -TestCases @(
@@ -186,6 +199,28 @@ Describe 'MSSQL connection profiles' {
     }
 }
 
+Describe 'MSSQL password encryption command' {
+    BeforeAll {
+        $sourceRoot = Split-Path -Parent $PSScriptRoot
+        . (Join-Path $sourceRoot 'MssqlDump.Profiles.ps1')
+        $script:encryptScript = Join-Path $sourceRoot 'Encrypt-MssqlDumpPassword.ps1'
+    }
+
+    It 'encrypts an explicit password and prompts when Password is omitted' {
+        $explicit = & $script:encryptScript -Password 'fixture-password'
+        (ConvertFrom-MssqlEncryptedPassword $explicit) | Should -BeExactly 'fixture-password'
+        { & $script:encryptScript -Password '' } | Should -Throw '*Password must not be empty*'
+
+        $secure = [securestring]::new()
+        foreach ($character in 'П@роль-测试-1234567890abcdef'.ToCharArray()) { $secure.AppendChar($character) }
+        $secure.MakeReadOnly()
+        Mock Read-Host { $secure }
+        $prompted = & $script:encryptScript
+        (ConvertFrom-MssqlEncryptedPassword $prompted) | Should -BeExactly 'П@роль-测试-1234567890abcdef'
+        Should -Invoke Read-Host -Times 1 -Exactly
+    }
+}
+
 Describe 'MSSQL Windows domain profiles' {
     BeforeAll {
         $sourceRoot = Split-Path -Parent $PSScriptRoot
@@ -217,27 +252,9 @@ Describe 'MSSQL Windows domain profiles' {
         }
     }
 
-    It 'resolves a windows-domain profile credential from SecretStore' {
-        Mock Assert-MssqlProfileVault {}
-        Mock Get-Secret {
-            $secure = [securestring]::new()
-            foreach ($character in 'fixture-password'.ToCharArray()) { $secure.AppendChar($character) }
-            $secure.MakeReadOnly()
-            [pscredential]::new('EXAMPLE\fixture-user', $secure)
-        }
-        $fixture = '{"remote":{"server":"tcp:sql.example.com,1433","database":"Orders","auth":"windows-domain","domain":"EXAMPLE","vault":"LocalVault","secret":"mssqldump-profile-0123456789abcdef0123456789abcdef"}}'
-        [IO.File]::WriteAllText($script:profileFile, $fixture)
-
-        $parameters = Resolve-MssqlProfile -Path $script:profileFile -Name 'remote'
-        $parameters.WindowsDomainAuth | Should -BeTrue
-        $parameters.WindowsDomain | Should -Be 'EXAMPLE'
-        $parameters.LocalWindowsAuth | Should -BeFalse
-        $parameters.Credential.UserName | Should -Be 'EXAMPLE\fixture-user'
-        Should -Invoke Assert-MssqlProfileVault -Times 1 -Exactly
-    }
-
     It 'rejects a domain field on SQL or current Windows profiles' {
-        $fixture = '{"sql":{"server":"sql.example.com","database":"Fixture","auth":"sql","domain":"EXAMPLE","vault":"Local","secret":"mssqldump-profile-0123456789abcdef0123456789abcdef"},"local":{"server":"lpc:.","database":"Fixture","auth":"windows","domain":"EXAMPLE"}}'
+        $encrypted = ConvertTo-MssqlEncryptedPassword 'fixture-password'
+        $fixture = '{"sql":{"server":"sql.example.com","database":"Fixture","auth":"sql","domain":"EXAMPLE","user":"fixture-user","password_encrypted":"' + $encrypted + '"},"local":{"server":"lpc:.","database":"Fixture","auth":"windows","domain":"EXAMPLE"}}'
         [IO.File]::WriteAllText($script:profileFile, $fixture)
 
         { Resolve-MssqlProfile -Path $script:profileFile -Name 'sql' } | Should -Throw '*Invalid MSSQL profile*'

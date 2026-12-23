@@ -46,32 +46,87 @@ function Assert-MssqlProfileDatabase([string]$Database) {
     }
 }
 
-function Assert-MssqlProfileVault([string]$Name) {
-    if ([string]::IsNullOrWhiteSpace($Name)) {
-        throw 'Specify the name of a registered local SecretStore vault.'
-    }
-
+function Get-MssqlPasswordKeystream([byte[]]$Nonce, [int]$Length) {
+    $key = [Text.Encoding]::UTF8.GetBytes('mssqldump-local-profile-v1')
+    $output = [byte[]]::new($Length)
+    $sha = [Security.Cryptography.SHA256]::Create()
     try {
-        Import-Module Microsoft.PowerShell.SecretManagement -RequiredVersion 1.1.2 -ErrorAction Stop
-        $matchesByName = @(Get-SecretVault -ErrorAction Stop | Where-Object Name -CEQ $Name)
-        if ($matchesByName.Count -eq 1 -and $matchesByName[0].ModuleName -ceq 'Microsoft.PowerShell.SecretStore') {
-            # SecretManagement resolves the vault from its registered module directory.
-            $module = Get-Module -ListAvailable -Name $matchesByName[0].ModulePath | Sort-Object Version -Descending | Select-Object -First 1
-            if ($module.Name -ceq 'Microsoft.PowerShell.SecretStore' -and $module.Version -eq [version]'1.0.6') {
-                return
-            }
+        $offset = 0
+        $counter = 0
+        while ($offset -lt $Length) {
+            $material = [byte[]]::new($key.Length + 16 + 4)
+            [Array]::Copy($key, 0, $material, 0, $key.Length)
+            [Array]::Copy($Nonce, 0, $material, $key.Length, 16)
+            $material[$key.Length + 16] = [byte](($counter -shr 24) -band 255)
+            $material[$key.Length + 17] = [byte](($counter -shr 16) -band 255)
+            $material[$key.Length + 18] = [byte](($counter -shr 8) -band 255)
+            $material[$key.Length + 19] = [byte]($counter -band 255)
+            $block = $sha.ComputeHash($material)
+            $take = [Math]::Min($block.Length, $Length - $offset)
+            [Array]::Copy($block, 0, $output, $offset, $take)
+            $offset += $take
+            $counter++
         }
-    } catch {
-        throw 'Cannot open the local SecretStore registration. Check the vault name and the module versions in README.md.'
+    } finally {
+        $sha.Dispose()
     }
-    throw 'Select an exact vault name registered with Microsoft.PowerShell.SecretStore.'
+    return , $output
+}
+
+function ConvertTo-MssqlEncryptedPasswordWithNonce([string]$PlainText, [byte[]]$Nonce) {
+    $plain = [Text.Encoding]::UTF8.GetBytes($PlainText)
+    $stream = Get-MssqlPasswordKeystream -Nonce $Nonce -Length $plain.Length
+    $cipher = [byte[]]::new($plain.Length)
+    for ($i = 0; $i -lt $plain.Length; $i++) {
+        $cipher[$i] = [byte]($plain[$i] -bxor $stream[$i])
+    }
+    $combined = [byte[]]::new($Nonce.Length + $cipher.Length)
+    [Array]::Copy($Nonce, 0, $combined, 0, $Nonce.Length)
+    [Array]::Copy($cipher, 0, $combined, $Nonce.Length, $cipher.Length)
+    return [Convert]::ToHexString($combined).ToLowerInvariant()
+}
+
+function ConvertTo-MssqlEncryptedPassword([string]$PlainText) {
+    if ([string]::IsNullOrEmpty($PlainText)) {
+        throw 'Password must not be empty.'
+    }
+    $nonce = [byte[]]::new(16)
+    [Security.Cryptography.RandomNumberGenerator]::Fill($nonce)
+    return ConvertTo-MssqlEncryptedPasswordWithNonce -PlainText $PlainText -Nonce $nonce
+}
+
+function ConvertFrom-MssqlEncryptedPassword([string]$Value) {
+    $invalid = 'Invalid encrypted password. Run encrypt-password again.'
+    if ([string]::IsNullOrWhiteSpace($Value)) { throw $invalid }
+    $text = $Value.Trim()
+    if ($text.Length % 2 -ne 0 -or $text -notmatch '^[0-9a-fA-F]+$' -or $text.Length -lt 32) {
+        throw $invalid
+    }
+    try {
+        $raw = [Convert]::FromHexString($text)
+    } catch {
+        throw $invalid
+    }
+    $nonce = $raw[0..15]
+    $cipher = if ($raw.Length -gt 16) { $raw[16..($raw.Length - 1)] } else { [byte[]]::new(0) }
+    $stream = Get-MssqlPasswordKeystream -Nonce ([byte[]]$nonce) -Length $cipher.Length
+    $plain = [byte[]]::new($cipher.Length)
+    for ($i = 0; $i -lt $cipher.Length; $i++) {
+        $plain[$i] = [byte]($cipher[$i] -bxor $stream[$i])
+    }
+    try {
+        $password = [Text.UTF8Encoding]::new($false, $true).GetString($plain)
+    } catch {
+        throw $invalid
+    }
+    if ([string]::IsNullOrEmpty($password)) { throw $invalid }
+    return $password
 }
 
 function Resolve-MssqlLegacyProfile([System.Text.Json.Nodes.JsonObject]$Entry, [string]$Database) {
     Assert-MssqlProfileDatabase $Database
     $hostName = Get-MssqlProfileText ($Entry['host'])
     $userName = Get-MssqlProfileText ($Entry['user'])
-    $password = Get-MssqlProfileText ($Entry['password'])
     $domainPresent = $Entry.ContainsKey('domain')
     $domainName = ''
     if ($domainPresent) {
@@ -79,6 +134,18 @@ function Resolve-MssqlLegacyProfile([System.Text.Json.Nodes.JsonObject]$Entry, [
         if ([string]::IsNullOrWhiteSpace($domainName)) {
             throw 'Invalid legacy MSSQL profile. Check type, host, port, user and password.'
         }
+    }
+    if ($Entry.ContainsKey('password') -and $Entry.ContainsKey('password_encrypted')) {
+        throw 'Invalid legacy MSSQL profile. Specify either password or password_encrypted.'
+    }
+    if ($Entry.ContainsKey('password_encrypted')) {
+        $encrypted = Get-MssqlProfileText ($Entry['password_encrypted'])
+        if ([string]::IsNullOrWhiteSpace($encrypted)) {
+            throw 'Invalid legacy MSSQL profile. Check password_encrypted.'
+        }
+        $password = ConvertFrom-MssqlEncryptedPassword $encrypted
+    } else {
+        $password = Get-MssqlProfileText ($Entry['password'])
     }
     $port = 0
 
@@ -105,6 +172,7 @@ function Resolve-MssqlLegacyProfile([System.Text.Json.Nodes.JsonObject]$Entry, [
         $result.WindowsDomainAuth = $true
         $result.WindowsDomain = $domainName
     }
+    $result | Add-Member -NotePropertyName LegacyProfile -NotePropertyValue $true -Force
     return $result
 }
 
@@ -141,27 +209,27 @@ function Resolve-MssqlProfile([string]$Path, [string]$Name, [string]$Database) {
         }
     }
     if ([string]::IsNullOrWhiteSpace($serverName) -or $serverName.Contains(';') -or
-        $auth -notin 'windows', 'sql', 'windows-domain' -or $entry.ContainsKey('password') -or !$domainValid) {
+        $auth -cnotin 'windows', 'sql', 'windows-domain' -or !$domainValid -or
+        $entry.ContainsKey('password') -or $entry.ContainsKey('vault') -or $entry.ContainsKey('secret')) {
         throw 'Invalid MSSQL profile. Check server and authentication settings.'
     }
 
     $credential = $null
     if ($auth -in 'sql', 'windows-domain') {
-        $vaultName = Get-MssqlProfileText ($entry['vault'])
-        $secretName = Get-MssqlProfileText ($entry['secret'])
-        if ($secretName -cnotmatch '\Amssqldump-profile-[0-9a-f]{32}\z') {
-            throw 'Invalid mssqldump credential reference.'
+        $userName = Get-MssqlProfileText ($entry['user'])
+        $encrypted = Get-MssqlProfileText ($entry['password_encrypted'])
+        if ([string]::IsNullOrWhiteSpace($userName) -or [string]::IsNullOrWhiteSpace($encrypted)) {
+            throw 'Invalid MSSQL profile. Specify user and password_encrypted.'
         }
-
-        Assert-MssqlProfileVault $vaultName
-        try {
-            $credential = Get-Secret -Name $secretName -Vault $vaultName -ErrorAction Stop
-        } catch {
-            throw 'Cannot read the mssqldump credential. Check that the selected SecretStore is available and unlocked.'
+        $password = ConvertFrom-MssqlEncryptedPassword $encrypted
+        $securePassword = [securestring]::new()
+        foreach ($character in $password.ToCharArray()) {
+            $securePassword.AppendChar($character)
         }
-        if ($credential -isnot [pscredential]) {
-            throw 'The mssqldump credential is missing or has the wrong type.'
-        }
+        $securePassword.MakeReadOnly()
+        $credential = [pscredential]::new($userName, $securePassword)
+    } elseif ($entry.ContainsKey('user') -or $entry.ContainsKey('password_encrypted')) {
+        throw 'Invalid MSSQL profile. Check server and authentication settings.'
     }
 
     $result = @{

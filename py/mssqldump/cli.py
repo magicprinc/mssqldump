@@ -11,7 +11,7 @@ from mssqldump import __version__
 from mssqldump.errors import MssqlDumpError
 from mssqldump.exporter import ExportSettings, export_batch, export_database
 from mssqldump.models import DirectResult, ExportResult
-from mssqldump.profiles import new_profile_wizard, profile_path, resolve_profile
+from mssqldump.profiles import encrypt_password, new_profile_wizard, profile_path, resolve_profile
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -117,6 +117,13 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     wizard.add_argument("-WhatIf", "--what-if", action="store_true", dest="what_if")
 
+    encrypt = subparsers.add_parser(
+        "encrypt-password",
+        help="encrypt a password for credentials.json and print hex",
+        description="Encrypt a password using the local credentials.json obfuscation key.",
+    )
+    encrypt.add_argument("password", nargs="?", help="password; prompt when omitted")
+
     return parser
 
 
@@ -137,6 +144,8 @@ def _resolve_settings(
     windows_domain_auth = bool(getattr(args, "windows_domain_auth", False))
     windows_domain = getattr(args, "windows_domain", None)
     direct = bool(getattr(args, "direct_compatibility", False))
+    if windows_domain is not None and not windows_domain_auth:
+        raise MssqlDumpError("Specify -Domain only with -WindowsDomainAuth.")
     if profile:
         if server or local_windows:
             raise MssqlDumpError("Specify either -Profile or -Server/-LocalWindowsAuth.")
@@ -150,18 +159,22 @@ def _resolve_settings(
         resolved = resolve_profile(profile_path(), profile, selected_database)
         domain_auth = resolved.windows_domain_auth
         domain_name = resolved.windows_domain or None
-        if windows_domain_auth or windows_domain is not None:
+        if windows_domain_auth:
             if resolved.local_windows_auth:
                 raise MssqlDumpError(
                     "Profiles using local Windows shared memory cannot use -WindowsDomainAuth.",
+                )
+            if not resolved.legacy_profile or resolved.windows_domain_auth:
+                raise MssqlDumpError(
+                    "Profile settings cannot be replaced by -WindowsDomainAuth. "
+                    "Edit the profile or use a legacy SQL profile.",
                 )
             if resolved.username is None or resolved.password is None:
                 raise MssqlDumpError(
                     "The selected profile does not contain credentials for -WindowsDomainAuth.",
                 )
             domain_auth = True
-            if windows_domain is not None:
-                domain_name = windows_domain
+            domain_name = windows_domain
         return (
             ExportSettings(
                 server=resolved.server,
@@ -184,8 +197,6 @@ def _resolve_settings(
             raise MssqlDumpError("Specify either -Server or -LocalWindowsAuth.")
     elif not server:
         raise MssqlDumpError("Specify -Server or -LocalWindowsAuth.")
-    if windows_domain is not None and not windows_domain_auth:
-        raise MssqlDumpError("Specify -Domain only with -WindowsDomainAuth.")
     username = getattr(args, "username", None)
     password = getattr(args, "password", None)
     if password is not None and username is None:
@@ -256,6 +267,16 @@ def _run_export(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_encrypt_password(args: argparse.Namespace) -> int:
+    password = args.password
+    if password is None:
+        import getpass
+
+        password = getpass.getpass("Password: ")
+    print(encrypt_password(password))
+    return 0
+
+
 def _run_install_from_database(args: argparse.Namespace) -> int:
     if not args.output_directory:
         raise MssqlDumpError("Specify -OutputDirectory for the install package.")
@@ -295,10 +316,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.print_help()
         return 0
     parser.add_argument("-?", action="help", help=argparse.SUPPRESS)
+    if args_list[0] == "encrypt-password":
+        if len(args_list) == 2 and args_list[1] in ("-h", "--help"):
+            parser.parse_args(args_list)
+            return 0
+        if len(args_list) == 1:
+            password = None
+        elif len(args_list) == 2:
+            password = args_list[1]
+        else:
+            print("Specify one password argument or omit it to prompt.", file=sys.stderr)
+            return 1
+        try:
+            return _run_encrypt_password(argparse.Namespace(password=password))
+        except MssqlDumpError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            return 130
     if args_list[0] not in {
         "export",
         "install-from-database",
         "new-profile",
+        "encrypt-password",
         "-h",
         "--help",
         "--version",
@@ -320,6 +360,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 what_if=parsed.what_if,
             )
             return 0
+        if parsed.command == "encrypt-password":
+            return _run_encrypt_password(parsed)
     except MssqlDumpError as exc:
         print(str(exc), file=sys.stderr)
         return 1

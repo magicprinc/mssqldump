@@ -40,6 +40,10 @@ python py/mssqldump install-from-database -Profile Orders `
 
 # Save a verified named profile (interactive)
 python py/mssqldump new-profile
+
+# Encrypt a password for credentials.json (prompt or argument)
+python py/mssqldump encrypt-password
+python py/mssqldump encrypt-password 'secret'
 ```
 
 The Python-style long options (`--server`, `--database`, `--output-directory`,
@@ -60,14 +64,28 @@ unqualified name. Domain logon uses Win32 `LogonUserW` with
 `LOGON32_LOGON_NEW_CREDENTIALS` and reverts the impersonation after opening the
 connection.
 
+Domain authentication prefers the current Windows identity (`windows` profile or
+no credentials), then a profile that explicitly says `auth: windows-domain`, and
+last explicit command-line parameters (`-WindowsDomainAuth`, `--username`,
+`--password`, optional `--domain`).
+
 Legacy `type: mssql` JSON entries support an optional `"domain"` field for
 Windows domain authentication; without it they use SQL authentication. Current
 profiles accept `auth: windows`, `auth: windows-domain` and `auth: sql` in
-`$HOME/.config/fink/mssqldump/credentials.json`. Credentials for current
-`windows-domain` and SQL profiles live in Microsoft.PowerShell.SecretStore;
-reading/writing them calls the installed PowerShell SecretManagement modules
-through `pwsh` and never prints the secret. Without those modules, legacy JSON
-entries and current `windows` profiles work without PowerShell modules. An
+`$HOME/.config/fink/mssqldump/credentials.json`. Credentials for `windows-domain`
+and SQL profiles use `user` and `password_encrypted` in that JSON file:
+
+```powershell
+python py/mssqldump encrypt-password          # prompts for the password
+python py/mssqldump encrypt-password 'secret' # prints encrypted hex
+```
+
+Prefer the prompt form: a password argument can remain in shell history or be visible in process listings.
+
+Passwords are encrypted with a key embedded in the exporter to keep the JSON
+unreadable at a glance; this is not strong protection against someone with the
+source and the file. Python has no PowerShell credential dependency. Legacy
+entries can use `password_encrypted` instead of plaintext `password`. An
 existing legacy profile can also be overridden from the command line with
 `-Profile Prod -WindowsDomainAuth -Domain CONTOSO` without editing the profile.
 

@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import os
 import re
-import subprocess
 import sys
 import time
 import uuid
@@ -17,9 +17,9 @@ from typing import Any
 
 from mssqldump.errors import MssqlDumpError
 
-PROFILE_NAME_PATTERN = re.compile(r"mssqldump-profile-[0-9a-f]{32}\Z")
 LEGACY_HOST_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]*$")
-PROFILE_NAME_HINT = "Profile name (letters, digits, dot, underscore or hyphen)"
+PASSWORD_CIPHER_KEY = b"mssqldump-local-profile-v1"
+PASSWORD_NONCE_LENGTH = 16
 
 
 @dataclass(frozen=True)
@@ -33,6 +33,7 @@ class ResolvedConnection:
     local_windows_auth: bool = False
     windows_domain_auth: bool = False
     windows_domain: str = ""
+    legacy_profile: bool = False
 
 
 class _DuplicateKeyError(ValueError):
@@ -153,175 +154,55 @@ def assert_profile_database(database: str | None) -> None:
         raise MssqlDumpError("Specify a valid database name with -Database or in the profile.")
 
 
-def _run_pwsh(script: str, env_extra: dict[str, str]) -> subprocess.CompletedProcess[str]:
-    env = {**os.environ, **env_extra}
-    return subprocess.run(
-        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
-        capture_output=True,
-        check=False,
-        env=env,
-        encoding="utf-8",
-        text=True,
-    )
+def _password_keystream(nonce: bytes, length: int) -> bytes:
+    output = bytearray()
+    counter = 0
+    while len(output) < length:
+        output.extend(
+            hashlib.sha256(
+                PASSWORD_CIPHER_KEY + nonce + counter.to_bytes(4, "big"),
+            ).digest(),
+        )
+        counter += 1
+    return bytes(output[:length])
 
 
-_VAULT_CHECK_SCRIPT = r"""
-$ErrorActionPreference = 'Stop'
-$name = $env:MSSQLDUMP_VAULT_NAME
-try {
-    Import-Module Microsoft.PowerShell.SecretManagement -RequiredVersion 1.1.2 -ErrorAction Stop
-    $matchesByName = @(Get-SecretVault -ErrorAction Stop | Where-Object { $_.Name -ceq $name })
-    if ($matchesByName.Count -eq 1 -and $matchesByName[0].ModuleName -ceq 'Microsoft.PowerShell.SecretStore') {
-        $module = Get-Module -ListAvailable -Name $matchesByName[0].ModulePath |
-            Sort-Object Version -Descending | Select-Object -First 1
-        if ($module.Name -ceq 'Microsoft.PowerShell.SecretStore' -and $module.Version -eq [version]'1.0.6') {
-            exit 0
-        }
-    }
-} catch {
-    exit 3
-}
-exit 2
-"""
-
-_GET_SECRET_SCRIPT = r"""
-$ErrorActionPreference = 'Stop'
-try {
-    Import-Module Microsoft.PowerShell.SecretManagement -RequiredVersion 1.1.2 -ErrorAction Stop
-    $credential = Get-Secret -Name $env:MSSQLDUMP_SECRET_NAME -Vault $env:MSSQLDUMP_VAULT_NAME -ErrorAction Stop
-} catch {
-    exit 2
-}
-if ($credential -isnot [pscredential]) { exit 3 }
-@{ userName = $credential.UserName; password = $credential.GetNetworkCredential().Password } | ConvertTo-Json -Compress
-"""
-
-_SET_SECRET_SCRIPT = r"""
-$ErrorActionPreference = 'Stop'
-try {
-    Import-Module Microsoft.PowerShell.SecretManagement -RequiredVersion 1.1.2 -ErrorAction Stop
-    $payload = [Console]::In.ReadToEnd() | ConvertFrom-Json
-    $secure = ConvertTo-SecureString $payload.password -AsPlainText -Force
-    $credential = [pscredential]::new($payload.userName, $secure)
-    Set-Secret -Name $env:MSSQLDUMP_SECRET_NAME -Vault $env:MSSQLDUMP_VAULT_NAME -Secret $credential -NoClobber -Confirm:$false -ErrorAction Stop
-} catch {
-    exit 2
-}
-"""
-
-_REMOVE_SECRET_SCRIPT = r"""
-$ErrorActionPreference = 'Stop'
-try {
-    Import-Module Microsoft.PowerShell.SecretManagement -RequiredVersion 1.1.2 -ErrorAction Stop
-    Remove-Secret -Name $env:MSSQLDUMP_SECRET_NAME -Vault $env:MSSQLDUMP_VAULT_NAME -Confirm:$false -ErrorAction Stop
-} catch {
-    exit 2
-}
-"""
+def _encrypt_password_with_nonce(password: str, nonce: bytes) -> str:
+    data = password.encode("utf-8")
+    stream = _password_keystream(nonce, len(data))
+    cipher = bytes(value ^ mask for value, mask in zip(data, stream, strict=True))
+    return (nonce + cipher).hex()
 
 
-def assert_profile_vault(name: str) -> None:
-    """Verify that the named vault is a local Microsoft.PowerShell.SecretStore 1.0.6 vault."""
-    if not name or not name.strip():
-        raise MssqlDumpError("Specify the name of a registered local SecretStore vault.")
+def encrypt_password(password: str) -> str:
+    """Encrypt a profile password for credentials.json using the local key."""
+    if not isinstance(password, str) or not password:
+        raise MssqlDumpError("Password must not be empty.")
+    return _encrypt_password_with_nonce(password, os.urandom(PASSWORD_NONCE_LENGTH))
+
+
+def decrypt_password(value: str) -> str:
+    """Decrypt a password_encrypted value from credentials.json."""
+    if not isinstance(value, str):
+        raise MssqlDumpError("Invalid encrypted password. Run encrypt-password again.")
+    text = value.strip()
+    if not text or len(text) % 2 or re.fullmatch(r"[0-9a-fA-F]+", text) is None:
+        raise MssqlDumpError("Invalid encrypted password. Run encrypt-password again.")
+    raw = bytes.fromhex(text)
+    if len(raw) < PASSWORD_NONCE_LENGTH:
+        raise MssqlDumpError("Invalid encrypted password. Run encrypt-password again.")
+    nonce = raw[:PASSWORD_NONCE_LENGTH]
+    cipher = raw[PASSWORD_NONCE_LENGTH:]
+    stream = _password_keystream(nonce, len(cipher))
     try:
-        result = _run_pwsh(_VAULT_CHECK_SCRIPT, {"MSSQLDUMP_VAULT_NAME": name})
-    except OSError as exc:
+        password = bytes(a ^ b for a, b in zip(cipher, stream, strict=True)).decode("utf-8")
+    except UnicodeDecodeError as exc:
         raise MssqlDumpError(
-            "Cannot open the local SecretStore registration. Check the vault name and the module "
-            "versions in README.md.",
+            "Invalid encrypted password. Run encrypt-password again.",
         ) from exc
-    if result.returncode == 0:
-        return
-    if result.returncode == 2:
-        raise MssqlDumpError(
-            "Select an exact vault name registered with Microsoft.PowerShell.SecretStore.",
-        )
-    raise MssqlDumpError(
-        "Cannot open the local SecretStore registration. Check the vault name and the module "
-        "versions in README.md.",
-    )
-
-
-def get_secret_credential(secret_name: str, vault_name: str) -> tuple[str, str]:
-    """Read a SQL credential from the registered PowerShell SecretStore vault."""
-    try:
-        result = _run_pwsh(
-            _GET_SECRET_SCRIPT,
-            {"MSSQLDUMP_SECRET_NAME": secret_name, "MSSQLDUMP_VAULT_NAME": vault_name},
-        )
-    except OSError as exc:
-        raise MssqlDumpError(
-            "Cannot read the mssqldump credential. Check that the selected SecretStore is "
-            "available and unlocked.",
-        ) from exc
-    if result.returncode == 3:
-        raise MssqlDumpError("The mssqldump credential is missing or has the wrong type.")
-    if result.returncode != 0:
-        raise MssqlDumpError(
-            "Cannot read the mssqldump credential. Check that the selected SecretStore is "
-            "available and unlocked.",
-        )
-    try:
-        payload = json.loads(result.stdout)
-        user = payload["userName"]
-        password = payload["password"]
-    except (ValueError, KeyError, TypeError) as exc:
-        raise MssqlDumpError("The mssqldump credential is missing or has the wrong type.") from exc
-    if not isinstance(user, str) or not isinstance(password, str):
-        raise MssqlDumpError("The mssqldump credential is missing or has the wrong type.")
-    return user, password
-
-
-def _set_secret_credential(secret_name: str, vault_name: str, user: str, password: str) -> None:
-    try:
-        result = subprocess.run(
-            ["pwsh", "-NoProfile", "-NonInteractive", "-Command", _SET_SECRET_SCRIPT],
-            capture_output=True,
-            check=False,
-            env={
-                **os.environ,
-                "MSSQLDUMP_SECRET_NAME": secret_name,
-                "MSSQLDUMP_VAULT_NAME": vault_name,
-            },
-            input=json.dumps({"userName": user, "password": password}),
-            encoding="utf-8",
-            text=True,
-        )
-    except OSError as exc:
-        raise MssqlDumpError(
-            "Cannot save the credential. Check that the selected SecretStore is unlocked and "
-            "writable.",
-        ) from exc
-    if result.returncode != 0:
-        raise MssqlDumpError(
-            "Cannot save the credential. Check that the selected SecretStore is unlocked and "
-            "writable.",
-        )
-
-
-def _remove_secret_credential(secret_name: str, vault_name: str) -> None:
-    try:
-        result = subprocess.run(
-            ["pwsh", "-NoProfile", "-NonInteractive", "-Command", _REMOVE_SECRET_SCRIPT],
-            capture_output=True,
-            check=False,
-            env={
-                **os.environ,
-                "MSSQLDUMP_SECRET_NAME": secret_name,
-                "MSSQLDUMP_VAULT_NAME": vault_name,
-            },
-            encoding="utf-8",
-            text=True,
-        )
-        if result.returncode != 0:
-            raise OSError("Remove-Secret failed")
-    except OSError:
-        warnings.warn(
-            "The profile could not be saved and its unused SecretStore entry could not be removed.",
-            UserWarning,
-            stacklevel=2,
-        )
+    if not password:
+        raise MssqlDumpError("Invalid encrypted password. Run encrypt-password again.")
+    return password
 
 
 def _resolve_legacy_profile(entry: dict[str, Any], database: str | None) -> ResolvedConnection:
@@ -329,7 +210,19 @@ def _resolve_legacy_profile(entry: dict[str, Any], database: str | None) -> Reso
     assert database is not None
     host = get_profile_text(entry.get("host"))
     user = get_profile_text(entry.get("user"))
-    password = get_profile_text(entry.get("password"))
+    if "password" in entry and "password_encrypted" in entry:
+        raise MssqlDumpError(
+            "Invalid legacy MSSQL profile. Specify either password or password_encrypted.",
+        )
+    if "password_encrypted" in entry:
+        encrypted = entry.get("password_encrypted")
+        if not isinstance(encrypted, str):
+            raise MssqlDumpError(
+                "Invalid legacy MSSQL profile. Check password_encrypted.",
+            )
+        password = decrypt_password(encrypted)
+    else:
+        password = get_profile_text(entry.get("password"))
     domain_present = "domain" in entry
     domain_name = ""
     if domain_present:
@@ -371,6 +264,7 @@ def _resolve_legacy_profile(entry: dict[str, Any], database: str | None) -> Reso
             password=password,
             windows_domain_auth=True,
             windows_domain=domain_name,
+            legacy_profile=True,
         )
     return ResolvedConnection(
         server=f"tcp:{host},{port}",
@@ -378,6 +272,7 @@ def _resolve_legacy_profile(entry: dict[str, Any], database: str | None) -> Reso
         username=user,
         password=password,
         local_windows_auth=False,
+        legacy_profile=True,
     )
 
 
@@ -416,7 +311,7 @@ def resolve_profile(
         not server_name.strip()
         or ";" in server_name
         or auth not in ("windows", "sql", "windows-domain")
-        or "password" in entry
+        or any(key in entry for key in ("password", "vault", "secret"))
         or not domain_valid
     ):
         raise MssqlDumpError("Invalid MSSQL profile. Check server and authentication settings.")
@@ -425,12 +320,15 @@ def resolve_profile(
     password: str | None = None
     windows_domain_auth = auth == "windows-domain"
     if auth in ("sql", "windows-domain"):
-        vault_name = get_profile_text(entry.get("vault"))
-        secret_name = get_profile_text(entry.get("secret"))
-        if PROFILE_NAME_PATTERN.fullmatch(secret_name) is None:
-            raise MssqlDumpError("Invalid mssqldump credential reference.")
-        assert_profile_vault(vault_name)
-        username, password = get_secret_credential(secret_name, vault_name)
+        username = get_profile_text(entry.get("user"))
+        encrypted = entry.get("password_encrypted")
+        if not username.strip() or not isinstance(encrypted, str) or not encrypted.strip():
+            raise MssqlDumpError(
+                "Invalid MSSQL profile. Specify user and password_encrypted.",
+            )
+        password = decrypt_password(encrypted)
+    elif any(key in entry for key in ("user", "password_encrypted")):
+        raise MssqlDumpError("Invalid MSSQL profile. Check server and authentication settings.")
     return ResolvedConnection(
         server=server_name,
         database=selected_database,
@@ -585,7 +483,9 @@ def _copy_windows_dacl(source: Path, destination: Path) -> None:
             ctypes.byref(sd),
         )
         if rc != 0:
-            return
+            raise MssqlDumpError(
+                f"Cannot read credentials.json ACL; refusing to replace it (Win32 error {rc}).",
+            )
         try:
             sddl = ctypes.c_wchar_p()
             if not advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW(
@@ -595,7 +495,9 @@ def _copy_windows_dacl(source: Path, destination: Path) -> None:
                 ctypes.byref(sddl),
                 None,
             ):
-                return
+                raise MssqlDumpError(
+                    "Cannot preserve credentials.json ACL; refusing to replace it.",
+                )
             try:
                 new_sd = ctypes.c_void_p()
                 if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -604,21 +506,28 @@ def _copy_windows_dacl(source: Path, destination: Path) -> None:
                     ctypes.byref(new_sd),
                     None,
                 ):
-                    return
+                    raise MssqlDumpError(
+                        "Cannot preserve credentials.json ACL; refusing to replace it.",
+                    )
                 try:
-                    advapi32.SetFileSecurityW(
+                    if not advapi32.SetFileSecurityW(
                         str(destination),
                         DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
                         new_sd,
-                    )
+                    ):
+                        raise MssqlDumpError(
+                            "Cannot preserve credentials.json ACL; refusing to replace it.",
+                        )
                 finally:
                     kernel32.LocalFree(new_sd)
             finally:
                 kernel32.LocalFree(ctypes.cast(sddl, ctypes.c_void_p))
         finally:
             kernel32.LocalFree(sd)
-    except (OSError, AttributeError):
-        return
+    except (OSError, AttributeError) as exc:
+        raise MssqlDumpError(
+            "Cannot preserve credentials.json ACL; refusing to replace it.",
+        ) from exc
 
 
 def add_profile(path: Path, name: str, entry: dict[str, Any]) -> None:
@@ -701,8 +610,6 @@ def new_profile_wizard(
     if auth in ("sql", "windows-domain"):
         import getpass
 
-        vault_name = input("Local SecretStore registration name: ").strip()
-        assert_profile_vault(vault_name)
         if auth == "windows-domain":
             windows_domain = input(
                 "Windows domain (optional if user is DOMAIN\\user or user@domain): ",
@@ -722,41 +629,32 @@ def new_profile_wizard(
             password = getpass.getpass("SQL password: ")
             if not password:
                 raise MssqlDumpError("Enter a SQL password.")
-        entry["vault"] = vault_name
-        entry["secret"] = "mssqldump-profile-" + uuid.uuid4().hex
 
-    secret_created = False
-    try:
-        session = open_schema_connection(
-            database=database_name,
-            application_name="mssqldump profile verification",
-            server=server_name,
-            username=username,
-            password=password,
-            local_windows_auth=auth == "windows" and server_name.lower() == "lpc:.",
-            windows_domain_auth=auth == "windows-domain",
-            windows_domain=windows_domain,
-            module_path=module_path,
-            trust_server_certificate=trust_server_certificate,
-            profile_connection=True,
+    session = open_schema_connection(
+        database=database_name,
+        application_name="mssqldump profile verification",
+        server=server_name,
+        username=username,
+        password=password,
+        local_windows_auth=auth == "windows" and server_name.lower() == "lpc:.",
+        windows_domain_auth=auth == "windows-domain",
+        windows_domain=windows_domain,
+        module_path=module_path,
+        trust_server_certificate=trust_server_certificate,
+        profile_connection=True,
+    )
+    session.close()
+    if what_if:
+        print(
+            f'What if: Performing the operation "Save verified connection profile" on '
+            f"target \"profile '{name}'\".",
         )
-        session.close()
-        if what_if:
-            print(
-                f'What if: Performing the operation "Save verified connection profile" on '
-                f"target \"profile '{name}'\".",
-            )
-            return False
-        if auth in ("sql", "windows-domain"):
-            assert username is not None
-            assert password is not None
-            assert_profile_vault(entry["vault"])
-            _set_secret_credential(entry["secret"], entry["vault"], username, password)
-            secret_created = True
-        add_profile(path, name, entry)
-    except Exception:
-        if secret_created:
-            _remove_secret_credential(entry["secret"], entry["vault"])
-        raise
+        return False
+    if auth in ("sql", "windows-domain"):
+        assert username is not None
+        assert password is not None
+        entry["user"] = username
+        entry["password_encrypted"] = encrypt_password(password)
+    add_profile(path, name, entry)
     print(f"Verified and saved profile '{name}'.")
     return True

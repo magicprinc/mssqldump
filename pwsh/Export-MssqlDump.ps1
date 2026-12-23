@@ -66,11 +66,14 @@ if ($PSCmdlet.ParameterSetName -eq 'Profile') {
     . (Join-Path $PSScriptRoot 'MssqlDump.Profiles.ps1')
     $connection = Resolve-MssqlProfile -Path (Get-MssqlProfilePath) -Name $ConnectionProfile -Database $selectedDatabase
     if ($WindowsDomainAuth) {
-        if ($connection.LocalWindowsAuth -or !$connection.Credential) {
+        if ($connection.LocalWindowsAuth -or !$connection.LegacyProfile -or $connection.ContainsKey('WindowsDomainAuth')) {
+            throw 'Profile settings cannot be replaced by -WindowsDomainAuth. Edit the profile or use a legacy SQL profile.'
+        }
+        if (!$connection.Credential) {
             throw 'The selected profile does not contain credentials for -WindowsDomainAuth.'
         }
         $connection.WindowsDomainAuth = $true
-        if ($Domain) { $connection.WindowsDomain = $Domain }
+        $connection.WindowsDomain = $Domain
     }
     $connection.ProfileConnection = $true
 }

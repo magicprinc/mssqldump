@@ -97,14 +97,20 @@ class _WindowsLogon:
         self._active = True
 
     def close(self) -> None:
+        revert_error: int | None = None
         try:
             if self._active:
-                self._advapi32.RevertToSelf()
+                if not self._advapi32.RevertToSelf():
+                    revert_error = int(ctypes.get_last_error())
                 self._active = False
         finally:
             if self._token:
                 self._kernel32.CloseHandle(self._token)
                 self._token = None
+        if revert_error is not None:
+            raise MssqlDumpError(
+                f"Windows domain impersonation could not be reverted (Win32 error {revert_error}).",
+            )
 
     def __enter__(self) -> _WindowsLogon:
         return self

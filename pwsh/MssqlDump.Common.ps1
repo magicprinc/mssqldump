@@ -76,13 +76,21 @@ public sealed class MssqlWindowsLogon : IDisposable {
         active = true;
     }
     public void Dispose() {
+        bool revertFailed = false;
+        int error = 0;
         if (active) {
-            RevertToSelf();
+            if (!RevertToSelf()) {
+                error = Marshal.GetLastWin32Error();
+                revertFailed = true;
+            }
             active = false;
         }
         if (token != IntPtr.Zero) {
             CloseHandle(token);
             token = IntPtr.Zero;
+        }
+        if (revertFailed) {
+            throw new Win32Exception(error);
         }
     }
 }

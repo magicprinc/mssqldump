@@ -63,21 +63,14 @@ def test_keeps_spaces_in_database_names(profile_file: Path) -> None:
     )
 
 
-def test_rejects_foreign_vault_reference_and_mixed_profile_before_vault(
-    profile_file: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def unexpected(*_args: object, **_kwargs: object) -> None:
-        raise AssertionError("Unexpected vault access.")
-
-    monkeypatch.setattr(profiles, "assert_profile_vault", unexpected)
+def test_rejects_removed_secret_store_fields_and_mixed_profile(profile_file: Path) -> None:
     fixture = (
         '{"foreign":{"server":"db.example.com","database":"Fixture","auth":"sql",'
         '"vault":"Local","secret":"unrelated"},'
         '"mixed":{"type":"mssql","auth":"sql"}}'
     )
     profile_file.write_text(fixture, encoding="utf-8")
-    with pytest.raises(MssqlDumpError, match="credential reference"):
+    with pytest.raises(MssqlDumpError, match="Invalid MSSQL profile"):
         profiles.resolve_profile(profile_file, "foreign")
     with pytest.raises(MssqlDumpError, match="mixes legacy"):
         profiles.resolve_profile(profile_file, "mixed", "Fixture")
@@ -125,62 +118,54 @@ def test_rejects_duplicate_json_keys_without_echoing_them(profile_file: Path) ->
     assert "json-sentinel" not in str(error.value)
 
 
-def test_rejects_credential_reference_with_trailing_line_break(
-    profile_file: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def unexpected(*_args: object, **_kwargs: object) -> None:
-        raise AssertionError("Unexpected vault access.")
-
-    monkeypatch.setattr(profiles, "assert_profile_vault", unexpected)
-    fixture = (
-        '{"bad":{"server":"sql.example.com","database":"Fixture","auth":"sql",'
-        '"vault":"Local","secret":"mssqldump-profile-0123456789abcdef0123456789abcdef\\n"}}'
-    )
-    profile_file.write_text(fixture, encoding="utf-8")
-    with pytest.raises(MssqlDumpError, match="credential reference"):
-        profiles.resolve_profile(profile_file, "bad")
+def test_rejects_invalid_encrypted_password(profile_file: Path) -> None:
+    for value in ("not-hex", "00", "zz", "0" * 32):
+        fixture = (
+            '{"bad":{"server":"sql.example.com","database":"Fixture","auth":"sql",'
+            f'"user":"fixture-login","password_encrypted":"{value}"}}}}'
+        )
+        profile_file.write_text(fixture, encoding="utf-8")
+        with pytest.raises(MssqlDumpError, match="Invalid encrypted password"):
+            profiles.resolve_profile(profile_file, "bad")
 
 
-def test_supports_sql_profile_with_secret_store(
-    profile_file: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    calls: list[tuple[str, str]] = []
-    monkeypatch.setattr(
-        profiles, "assert_profile_vault", lambda name: calls.append(("vault", name))
-    )
-    monkeypatch.setattr(
-        profiles,
-        "get_secret_credential",
-        lambda secret, vault: ("fixture-login", "fixture-password"),
-    )
+def test_supports_sql_profile_with_encrypted_password(profile_file: Path) -> None:
+    encrypted = profiles.encrypt_password("fixture-password")
     fixture = (
         '{"remote":{"server":"tcp:sql.example.com,1433","database":"Orders","auth":"sql",'
-        '"vault":"LocalVault","secret":"mssqldump-profile-0123456789abcdef0123456789abcdef"}}'
+        f'"user":"fixture-login","password_encrypted":"{encrypted}"}}}}'
     )
     profile_file.write_text(fixture, encoding="utf-8")
     resolved = profiles.resolve_profile(profile_file, "remote")
     assert resolved.username == "fixture-login"
     assert resolved.password == "fixture-password"
     assert resolved.database == "Orders"
-    assert calls == [("vault", "LocalVault")]
+    assert resolved.windows_domain_auth is False
 
 
-@pytest.mark.parametrize("return_code", [0, 2])
-def test_assert_profile_vault_checks_exact_registered_vault(
-    monkeypatch: pytest.MonkeyPatch,
-    return_code: int,
-) -> None:
-    monkeypatch.setattr(
-        profiles,
-        "_run_pwsh",
-        lambda script, env: subprocess.CompletedProcess([], return_code, "", ""),
+def test_encrypt_password_roundtrip_fixed_vector_and_errors() -> None:
+    for password in ("a", "P@ss слово 123", "x" * 100):
+        encrypted = profiles.encrypt_password(password)
+        assert encrypted != password
+        assert profiles.decrypt_password(encrypted) == password
+    assert (
+        profiles.decrypt_password(
+            "000102030405060708090a0b0c0d0e0fd3315e8ac477ff920dde38d4875bef78",
+        )
+        == "fixture-password"
     )
-    if return_code == 0:
-        profiles.assert_profile_vault("Local")
-    else:
-        with pytest.raises(MssqlDumpError, match="exact vault name"):
-            profiles.assert_profile_vault("Local*")
+    assert (
+        profiles.decrypt_password(
+            "000102030405060708090a0b0c0d0e0f65c7662f31d5246fc66ec78a168116f4"
+            "86a99202a6fb1469058dd0a32f9d32d0d92d44",
+        )
+        == "П@роль-测试-1234567890abcdef"
+    )
+    with pytest.raises(MssqlDumpError, match="Password must not be empty"):
+        profiles.encrypt_password("")
+    for value in ("", "abc", "zz", "00", "0" * 32):
+        with pytest.raises(MssqlDumpError, match="Invalid encrypted password"):
+            profiles.decrypt_password(value)
 
 
 def test_accepts_json_comments_and_trailing_commas(profile_file: Path) -> None:
@@ -281,6 +266,29 @@ def test_reads_legacy_windows_domain_profile(profile_file: Path) -> None:
     assert profile_file.read_text(encoding="utf-8") == fixture
 
 
+def test_reads_legacy_profile_with_encrypted_password(profile_file: Path) -> None:
+    encrypted = profiles.encrypt_password("fixture-password")
+    fixture = (
+        '{"old":{"type":"mssql","host":"sql.example.com","port":1433,'
+        '"user":"fixture-user","password_encrypted":'
+        f'"{encrypted}"}}}}'
+    )
+    profile_file.write_text(fixture, encoding="utf-8")
+    resolved = profiles.resolve_profile(profile_file, "old", "Fixture")
+    assert resolved.username == "fixture-user"
+    assert resolved.password == "fixture-password"
+    assert resolved.windows_domain_auth is False
+
+    both = (
+        '{"old":{"type":"mssql","host":"sql.example.com","port":1433,'
+        '"user":"fixture-user","password":"plain","password_encrypted":'
+        f'"{encrypted}"}}}}'
+    )
+    profile_file.write_text(both, encoding="utf-8")
+    with pytest.raises(MssqlDumpError, match="either password or password_encrypted"):
+        profiles.resolve_profile(profile_file, "old", "Fixture")
+
+
 @pytest.mark.parametrize("domain", ['""', "null", "123", '"   "'])
 def test_rejects_invalid_legacy_domain_field(profile_file: Path, domain: str) -> None:
     fixture = (
@@ -292,22 +300,14 @@ def test_rejects_invalid_legacy_domain_field(profile_file: Path, domain: str) ->
         profiles.resolve_profile(profile_file, "prod", "Fixture")
 
 
-def test_supports_windows_domain_profile_with_secret_store(
-    profile_file: Path, monkeypatch: pytest.MonkeyPatch
+def test_supports_windows_domain_profile_with_encrypted_password(
+    profile_file: Path,
 ) -> None:
-    calls: list[tuple[str, str]] = []
-    monkeypatch.setattr(
-        profiles, "assert_profile_vault", lambda name: calls.append(("vault", name))
-    )
-    monkeypatch.setattr(
-        profiles,
-        "get_secret_credential",
-        lambda secret, vault: ("fixture-user", "fixture-password"),
-    )
+    encrypted = profiles.encrypt_password("fixture-password")
     fixture = (
         '{"remote":{"server":"tcp:sql.example.com,1433","database":"Orders",'
-        '"auth":"windows-domain","domain":"EXAMPLE","vault":"LocalVault",'
-        '"secret":"mssqldump-profile-0123456789abcdef0123456789abcdef"}}'
+        '"auth":"windows-domain","domain":"EXAMPLE","user":"fixture-user",'
+        f'"password_encrypted":"{encrypted}"}}}}'
     )
     profile_file.write_text(fixture, encoding="utf-8")
     resolved = profiles.resolve_profile(profile_file, "remote")
@@ -316,14 +316,13 @@ def test_supports_windows_domain_profile_with_secret_store(
     assert resolved.windows_domain_auth is True
     assert resolved.windows_domain == "EXAMPLE"
     assert resolved.local_windows_auth is False
-    assert calls == [("vault", "LocalVault")]
 
 
 def test_windows_domain_profile_rejects_domain_on_other_auth_modes(profile_file: Path) -> None:
+    encrypted = profiles.encrypt_password("fixture-password")
     fixture = (
         '{"sql":{"server":"sql.example.com","database":"Fixture","auth":"sql",'
-        '"domain":"EXAMPLE","vault":"LocalVault",'
-        '"secret":"mssqldump-profile-0123456789abcdef0123456789abcdef"},'
+        f'"domain":"EXAMPLE","user":"fixture-user","password_encrypted":"{encrypted}"}},'
         '"local":{"server":"lpc:.","database":"Fixture","auth":"windows","domain":"EXAMPLE"}}'
     )
     profile_file.write_text(fixture, encoding="utf-8")
@@ -346,3 +345,142 @@ def test_splits_windows_domain_identity() -> None:
         common._split_windows_identity("EXAMPLE\\user", "OTHER")
     with pytest.raises(MssqlDumpError, match="DOMAIN"):
         common._split_windows_identity("EXAMPLE\\", None)
+
+
+def test_windows_logon_close_fails_closed_when_revert_fails() -> None:
+    from mssqldump import common
+
+    class FakeAdvapi32:
+        def RevertToSelf(self) -> int:
+            return 0
+
+    class FakeKernel32:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def CloseHandle(self, _handle: object) -> int:
+            self.closed = True
+            return 1
+
+    logon = common._WindowsLogon.__new__(common._WindowsLogon)
+    logon._advapi32 = FakeAdvapi32()
+    logon._kernel32 = FakeKernel32()
+    logon._active = True
+    logon._token = 123
+    with pytest.raises(MssqlDumpError, match="could not be reverted"):
+        logon.close()
+    assert logon._token is None
+    assert logon._kernel32.closed is True
+
+
+def test_add_profile_aborts_when_acl_cannot_be_preserved(
+    profile_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = '{"keep":{"server":"lpc:.","database":"Fixture","auth":"windows"}}'
+    profile_file.write_text(original, encoding="utf-8")
+
+    class DummyLock:
+        def __init__(self, *_args: object) -> None:
+            pass
+
+        def __enter__(self) -> DummyLock:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    def fail_acl(_source: Path, _destination: Path) -> None:
+        raise MssqlDumpError("Cannot preserve credentials.json ACL; refusing to replace it.")
+
+    monkeypatch.setattr(profiles, "ProfileLock", DummyLock)
+    monkeypatch.setattr(profiles, "_copy_windows_dacl", fail_acl)
+    monkeypatch.setattr(profiles.sys, "platform", "win32")
+    with pytest.raises(MssqlDumpError, match=r"Cannot preserve credentials\.json ACL"):
+        profiles.add_profile(
+            profile_file,
+            "new",
+            {"server": "lpc:.", "database": "D", "auth": "windows"},
+        )
+    assert profile_file.read_text(encoding="utf-8") == original
+    assert not list(profile_file.parent.glob(".credentials-*.tmp"))
+
+
+def test_new_profile_wizard_what_if_failure_and_unicode_password(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from mssqldump import common
+
+    path = tmp_path / "credentials.json"
+    monkeypatch.setattr(profiles, "profile_path", lambda: path)
+    server_calls = []
+
+    def fake_open(**kwargs: object) -> SimpleNamespace:
+        server_calls.append(kwargs)
+        return SimpleNamespace(close=lambda: None)
+
+    monkeypatch.setattr(common, "open_schema_connection", fake_open)
+    password = "П@роль-测试-1234567890abcdef"
+    answers = iter(
+        [
+            "Wizard",
+            "tcp:sql.example.com,1433",
+            "Orders",
+            "windows-domain",
+            "EXAMPLE",
+            "EXAMPLE\fixture-user",
+        ],
+    )
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+    monkeypatch.setattr("getpass.getpass", lambda _prompt="": password)
+
+    assert profiles.new_profile_wizard(what_if=True, trust_server_certificate=True) is False
+    assert not path.exists()
+    assert server_calls and server_calls[0]["windows_domain_auth"] is True
+
+    answers = iter(
+        [
+            "Wizard",
+            "tcp:sql.example.com,1433",
+            "Orders",
+            "windows-domain",
+            "EXAMPLE",
+            "EXAMPLE\fixture-user",
+        ],
+    )
+    assert profiles.new_profile_wizard(trust_server_certificate=True) is True
+    entry = profiles.read_profile_map(path)["Wizard"]
+    assert entry["auth"] == "windows-domain"
+    assert entry["domain"] == "EXAMPLE"
+    assert entry["user"] == "EXAMPLE\fixture-user"
+    assert "vault" not in entry and "secret" not in entry
+    assert entry["password_encrypted"] != password
+    assert profiles.decrypt_password(entry["password_encrypted"]) == password
+    resolved = profiles.resolve_profile(path, "Wizard")
+    assert resolved.windows_domain_auth is True
+    assert resolved.windows_domain == "EXAMPLE"
+    assert resolved.username == "EXAMPLE\fixture-user"
+    assert resolved.password == password
+
+    def fail_open(**_kwargs: object) -> SimpleNamespace:
+        raise MssqlDumpError("Cannot verify the SQL connection and schema access.")
+
+    monkeypatch.setattr(common, "open_schema_connection", fail_open)
+    monkeypatch.setattr(profiles, "profile_path", lambda: tmp_path / "failed.json")
+    answers = iter(
+        [
+            "Failed",
+            "tcp:sql.example.com,1433",
+            "Orders",
+            "windows-domain",
+            "EXAMPLE",
+            "EXAMPLE\fixture-user",
+        ],
+    )
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+    with pytest.raises(MssqlDumpError, match="Cannot verify"):
+        profiles.new_profile_wizard(trust_server_certificate=True)
+    assert not (tmp_path / "failed.json").exists()
