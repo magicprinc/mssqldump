@@ -21,3 +21,5 @@ CREATE NONCLUSTERED INDEX [IX_ParcelCompressed_Payload] ON [lab].[ParcelCompress
 )
 INCLUDE([Payload]) WITH (PAD_INDEX = OFF, STATISTICS_NORECOMPUTE = OFF, SORT_IN_TEMPDB = OFF, DROP_EXISTING = OFF, ONLINE = OFF, ALLOW_ROW_LOCKS = ON, ALLOW_PAGE_LOCKS = ON, OPTIMIZE_FOR_SEQUENTIAL_KEY = OFF, DATA_COMPRESSION = PAGE) ON [PRIMARY]
 GO
+EXEC sys.sp_addextendedproperty @name=N'MS_Description', @value=N'Fictional parcel tracking fixture' , @level0type=N'SCHEMA',@level0name=N'lab', @level1type=N'TABLE',@level1name=N'ParcelCompressed'
+GO

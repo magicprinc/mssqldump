@@ -37,6 +37,15 @@ Describe 'Reference SQL export comparison' {
         { Assert-SqlExport -Expected $reference -Actual $actual } | Should -Throw $Message
     }
 
+    It 'accepts and compares a sql.defer companion' {
+        [IO.File]::WriteAllText((Join-Path $actual 'view/a.sql'), "SELECT 1;`n")
+        [IO.File]::WriteAllText((Join-Path $reference 'view/a.sql.defer'), "ALTER TABLE x;`n")
+        [IO.File]::WriteAllText((Join-Path $actual 'view/a.sql.defer'), "ALTER TABLE x;`n")
+        { Assert-SqlExport -Expected $reference -Actual $actual } | Should -Not -Throw
+        [IO.File]::WriteAllText((Join-Path $actual 'view/a.sql.defer'), "ALTER TABLE y;`n")
+        { Assert-SqlExport -Expected $reference -Actual $actual } | Should -Throw '*Changed: view/a.sql.defer*'
+    }
+
     It 'rejects a hidden extra SQL file' {
         [IO.File]::WriteAllText((Join-Path $actual 'view/a.sql'), "SELECT 1;`n")
         $hidden = Join-Path $actual '.extra.sql'

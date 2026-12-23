@@ -72,7 +72,7 @@ Omit credentials on the export command. A profile set to `windows` also uses the
 
 Batch exports run in alphabetical order and create one folder per database using its exact SQL Server name. `-AllDatabases` selects visible user databases and excludes `master`, `model`, `msdb`, and `tempdb`. Both batch modes connect to `master`. The login must be able to connect there and see the requested databases. If an export fails, the remaining databases are still attempted and the batch reports failure. Existing packages are never overwritten.
 
-Related SQL sits with its object. For example, `table/dbo.Order.Table.sql` and `table/dbo.Order.Table.keys.sql` share a folder. `Install.sql` runs each file in dependency order.
+Table SQL stays with the table: comments, local check constraints, indexes and Full-Text indexes are emitted in `table/dbo.Order.Table.sql`. Order-sensitive table dependencies (foreign keys, triggers, legacy bindings, deferred child properties) go into one companion `table/dbo.Order.Table.sql.defer`; if there is nothing deferred, no `.defer` file is written. Table permissions keep their `.security.sql` file, and other object types keep their existing companion layout. Mixed or unsafe table batches fail the export before publishing. `Install.sql` runs all main objects, then table defer files, then remaining late steps and security in dependency order.
 
 On success, the exporter returns `Path`, `Install`, and `WarningsReport`. If the command fails, treat any files it left behind as incomplete and retry in a new empty folder.
 

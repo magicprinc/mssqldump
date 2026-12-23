@@ -547,6 +547,399 @@ function Test-MssqlTriggerOrderCall($Statement, $Parser) {
         $trigger.Identifiers.Count -le 2 -and !($trigger.Identifiers | Where-Object { !$_.Value })) { $true }
 }
 
+function Test-MssqlExternalFunctionReference($Fragment) {
+    $visitor = [MssqlInstallAstVisitor]::new()
+    $Fragment.Accept($visitor)
+    return ($visitor.FunctionTargets.Count -gt 0 -or $visitor.Remote.Count -gt 0)
+}
+
+function Get-MssqlConstraintDefinitionPhase($Constraint) {
+    $kind = $Constraint.GetType().Name
+    if ($kind -in 'ForeignKeyConstraintDefinition', 'GraphConnectionConstraintDefinition') {
+        return [pscustomobject]@{ Phase = 'defer'; Eligible = $true }
+    }
+    if ($kind -eq 'CheckConstraintDefinition') {
+        $phase = if (Test-MssqlExternalFunctionReference $Constraint) { 'defer' } else { 'main' }
+        return [pscustomobject]@{ Phase = $phase; Eligible = $true }
+    }
+    if ($kind -eq 'DefaultConstraintDefinition') {
+        $phase = if (Test-MssqlExternalFunctionReference $Constraint) { 'defer' } else { 'main' }
+        return [pscustomobject]@{ Phase = $phase; Eligible = $false }
+    }
+    if ($kind -eq 'UniqueConstraintDefinition') {
+        return [pscustomobject]@{ Phase = 'main'; Eligible = $false }
+    }
+    return [pscustomobject]@{ Phase = 'defer'; Eligible = $false }
+}
+
+function Get-MssqlConstraintName($Constraint) {
+    if ($Constraint.PSObject.Properties['ConstraintIdentifier'] -and $Constraint.ConstraintIdentifier) {
+        return [string]$Constraint.ConstraintIdentifier.Value
+    }
+    return $null
+}
+
+function Get-MssqlTableConstraintEntry($Ast) {
+    $statements = @($Ast.Batches.Statements)
+    $columnNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($statement in $statements) {
+        if (($statement -is [Microsoft.SqlServer.TransactSql.ScriptDom.CreateTableStatement] -or
+                $statement -is [Microsoft.SqlServer.TransactSql.ScriptDom.AlterTableAddTableElementStatement]) -and $statement.Definition) {
+            foreach ($column in $statement.Definition.ColumnDefinitions) { $null = $columnNames.Add([string]$column.ColumnIdentifier.Value) }
+        }
+    }
+    $entries = [Collections.Generic.List[object]]::new()
+    foreach ($statement in $statements) {
+        $candidates = [Collections.Generic.List[object]]::new()
+        if ($statement -is [Microsoft.SqlServer.TransactSql.ScriptDom.CreateTableStatement] -and $statement.Definition) {
+            foreach ($constraint in $statement.Definition.TableConstraints) { $candidates.Add([pscustomobject]@{ Constraint = $constraint; Main = $true }) }
+            foreach ($column in $statement.Definition.ColumnDefinitions) {
+                foreach ($constraint in $column.Constraints) { $candidates.Add([pscustomobject]@{ Constraint = $constraint; Main = $true }) }
+            }
+        } elseif ($statement -is [Microsoft.SqlServer.TransactSql.ScriptDom.AlterTableAddTableElementStatement] -and $statement.Definition) {
+            foreach ($constraint in $statement.Definition.TableConstraints) { $candidates.Add([pscustomobject]@{ Constraint = $constraint; Main = $false }) }
+            foreach ($column in $statement.Definition.ColumnDefinitions) {
+                foreach ($constraint in $column.Constraints) { $candidates.Add([pscustomobject]@{ Constraint = $constraint; Main = $true }) }
+            }
+        }
+        foreach ($candidate in $candidates) {
+            $constraint = $candidate.Constraint
+            $name = Get-MssqlConstraintName $constraint
+            $phase = Get-MssqlConstraintDefinitionPhase $constraint
+            $actualPhase = $phase.Phase
+            if ($candidate.Main -and $constraint.GetType().Name -notin 'ForeignKeyConstraintDefinition', 'GraphConnectionConstraintDefinition') {
+                $actualPhase = 'main'
+            }
+            $entries.Add([pscustomobject]@{ Name = $name; Phase = $actualPhase; Eligible = $phase.Eligible; Kind = $constraint.GetType().Name })
+        }
+    }
+    return $entries
+}
+
+function Get-MssqlTableIdentity($Ast, [string]$FallbackSchema) {
+    foreach ($statement in $Ast.Batches.Statements) {
+        if ($statement -is [Microsoft.SqlServer.TransactSql.ScriptDom.CreateTableStatement]) {
+            $ids = @($statement.SchemaObjectName.Identifiers | ForEach-Object Value)
+            if ($ids.Count) {
+                $table = $ids[-1]
+                $schema = if ($ids.Count -gt 1) { $ids[-2] } else { $FallbackSchema }
+                return [pscustomobject]@{ Schema = $schema; Table = $table }
+            }
+        }
+    }
+    return [pscustomobject]@{ Schema = $FallbackSchema; Table = '' }
+}
+
+function Get-MssqlExtendedPropertyLevel($Statement) {
+    if (!$Statement.ExecuteSpecification) { return $null }
+    $spec = $Statement.ExecuteSpecification
+    if ($spec.Variable -or $spec.ExecuteContext -or $spec.LinkedServer -or $Statement.Options.Count) { return $null }
+    $entity = $spec.ExecutableEntity
+    if ($entity -isnot [Microsoft.SqlServer.TransactSql.ScriptDom.ExecutableProcedureReference]) { return $null }
+    $procedureReference = $entity.ProcedureReference
+    $procedure = if ($procedureReference) { $procedureReference.ProcedureReference } else { $null }
+    if (!$procedure -or !$procedure.Name) { return $null }
+    $name = $procedure.Name
+    $ids = @($name.Identifiers | ForEach-Object Value)
+    if (!$ids.Count) { return $null }
+    $base = $ids[-1].ToLowerInvariant()
+    if ($base -notin 'sp_addextendedproperty', 'sp_updateextendedproperty', 'sp_dropextendedproperty') { return $null }
+    if ($ids.Count -gt 2 -or ($ids.Count -eq 2 -and $ids[0].ToLowerInvariant() -notin 'sys', 'dbo')) { return $null }
+    if ($procedure.FragmentLength -ne $name.FragmentLength) { return $null }
+    $levels = @{}
+    foreach ($parameter in $entity.Parameters) {
+        if (!$parameter.Variable -or $parameter.IsOutput) { $levels['@unknown'] = '1'; continue }
+        $key = $parameter.Variable.Name.ToLowerInvariant()
+        $value = $parameter.ParameterValue
+        if ($value -is [Microsoft.SqlServer.TransactSql.ScriptDom.StringLiteral]) {
+            $levels[$key] = $value.Value
+        } elseif ($value -is [Microsoft.SqlServer.TransactSql.ScriptDom.NullLiteral]) {
+            $levels[$key] = ''
+        } elseif ($key -in '@level0type', '@level1type', '@level1name', '@level2type', '@level2name') {
+            $levels['@unknown'] = '1'
+        }
+    }
+    return $levels
+}
+
+function Get-MssqlExtendedPropertyPhase($Statement, [string]$TableName, $Comparer) {
+    $levels = Get-MssqlExtendedPropertyLevel $Statement
+    if (!$levels -or $levels.ContainsKey('@unknown')) { return 'defer' }
+    $level1Type = if ($levels.ContainsKey('@level1type')) { $levels['@level1type'].Trim().ToUpperInvariant() } else { '' }
+    $level1Name = if ($levels.ContainsKey('@level1name')) { $levels['@level1name'] } else { '' }
+    $level2Type = if ($levels.ContainsKey('@level2type')) { $levels['@level2type'].Trim().ToUpperInvariant() } else { '' }
+    if ($level1Type -eq 'TABLE' -and $TableName -and $Comparer.Compare($level1Name, $TableName) -eq 0 -and $level2Type -in '', 'COLUMN') {
+        return 'main'
+    }
+    return 'defer'
+}
+
+function Get-MssqlTableStatementGroup($Statement, $Parser, $Entries, $Comparer, [string]$TableSchema, [string]$TableName) {
+    $kind = $Statement.GetType().Name
+    if ($kind -eq 'PredicateSetStatement') { return @('set') }
+    if ($kind -in 'GrantStatement', 'DenyStatement', 'RevokeStatement', 'AlterRoleStatement') { return @('security') }
+    if ($kind -eq 'CreateTableStatement') {
+        $constraints = [Collections.Generic.List[object]]::new()
+        foreach ($item in $Statement.Definition.TableConstraints) { $constraints.Add($item) }
+        foreach ($column in $Statement.Definition.ColumnDefinitions) {
+            foreach ($item in $column.Constraints) { $constraints.Add($item) }
+        }
+        foreach ($item in $constraints) {
+            if ($item.GetType().Name -in 'ForeignKeyConstraintDefinition', 'GraphConnectionConstraintDefinition') {
+                throw "Table $TableSchema.$TableName`: inline cross-table foreign key cannot be exported safely; script it as a separate ALTER TABLE batch."
+            }
+        }
+        return @('main')
+    }
+    if ($kind -eq 'AlterTableAddTableElementStatement') {
+        $groups = [Collections.Generic.List[string]]::new()
+        if ($Statement.Definition) {
+            if ($Statement.Definition.ColumnDefinitions.Count) { $groups.Add('main') }
+            foreach ($column in $Statement.Definition.ColumnDefinitions) {
+                foreach ($constraint in $column.Constraints) {
+                    if ((Get-MssqlConstraintDefinitionPhase $constraint).Phase -eq 'defer') { $groups.Add('defer') }
+                }
+            }
+            foreach ($constraint in $Statement.Definition.TableConstraints) {
+                $groups.Add((Get-MssqlConstraintDefinitionPhase $constraint).Phase)
+            }
+        }
+        if (!$groups.Count) { return @('main') }
+        return @($groups | Sort-Object -Unique)
+    }
+    if ($kind -eq 'AlterTableConstraintModificationStatement') {
+        $phases = [Collections.Generic.List[string]]::new()
+        if ($Statement.All) {
+            foreach ($entry in $Entries) { if ($entry.Eligible) { $phases.Add($entry.Phase) } }
+        } else {
+            $names = @($Statement.ConstraintNames | ForEach-Object Value)
+            if (!$names.Count) { throw "Table $TableSchema.$TableName`: CHECK/NOCHECK CONSTRAINT has no target." }
+            foreach ($name in $names) {
+                $foundEntries = @($Entries | Where-Object { $_.Name -and $Comparer.Compare($_.Name, $name) -eq 0 })
+                if (!$foundEntries.Count) {
+                    throw "Table $TableSchema.$TableName`: constraint '$name' in CHECK/NOCHECK CONSTRAINT was not declared in the table export."
+                }
+                foreach ($entry in $foundEntries) { $phases.Add($entry.Phase) }
+            }
+        }
+        $unique = @($phases | Sort-Object -Unique)
+        if ($unique.Count -gt 1) {
+            throw "Table $TableSchema.$TableName`: CHECK/NOCHECK CONSTRAINT ALL/names span both main and deferred constraints; split or regenerate the batch."
+        }
+        if (!$unique.Count) { return @('main') }
+        return @($unique[0])
+    }
+    if ($kind -in 'CreateTriggerStatement', 'CreateOrAlterTriggerStatement', 'AlterTriggerStatement', 'AlterTableTriggerModificationStatement', 'EnableDisableTriggerStatement') {
+        return @('defer')
+    }
+    if ($kind -eq 'ExecuteStatement') {
+        if (Test-MssqlTriggerOrderCall -Statement $Statement -Parser $Parser) { return @('defer') }
+        if ($null -ne (Get-MssqlExtendedPropertyLevel $Statement)) {
+            return @((Get-MssqlExtendedPropertyPhase -Statement $Statement -TableName $TableName -Comparer $Comparer))
+        }
+        return @('defer')
+    }
+    if ((Get-MssqlFullTextPhase $kind) -eq 2) { return @('main') }
+    if ($kind -eq 'CreateIndexStatement' -and (Test-MssqlExternalFunctionReference $Statement)) { return @('defer') }
+    return @('main')
+}
+
+function Get-MssqlDeclaredChildName($Statement) {
+    $names = [Collections.Generic.List[string]]::new()
+    if ($Statement -is [Microsoft.SqlServer.TransactSql.ScriptDom.CreateTableStatement] -and $Statement.Definition) {
+        foreach ($constraint in $Statement.Definition.TableConstraints) {
+            $name = Get-MssqlConstraintName $constraint
+            if ($name) { $names.Add($name) }
+        }
+        foreach ($column in $Statement.Definition.ColumnDefinitions) {
+            foreach ($constraint in $column.Constraints) {
+                $name = Get-MssqlConstraintName $constraint
+                if ($name) { $names.Add($name) }
+            }
+        }
+        foreach ($index in $Statement.Definition.Indexes) {
+            if ($index.Name -and $index.Name.Value) { $names.Add([string]$index.Name.Value) }
+        }
+    } elseif ($Statement -is [Microsoft.SqlServer.TransactSql.ScriptDom.AlterTableAddTableElementStatement] -and $Statement.Definition) {
+        foreach ($constraint in $Statement.Definition.TableConstraints) {
+            $name = Get-MssqlConstraintName $constraint
+            if ($name) { $names.Add($name) }
+        }
+        foreach ($column in $Statement.Definition.ColumnDefinitions) {
+            foreach ($constraint in $column.Constraints) {
+                $name = Get-MssqlConstraintName $constraint
+                if ($name) { $names.Add($name) }
+            }
+        }
+    } elseif ($Statement -is [Microsoft.SqlServer.TransactSql.ScriptDom.CreateIndexStatement]) {
+        if ($Statement.Name -and $Statement.Name.Value) { $names.Add([string]$Statement.Name.Value) }
+    } elseif ($Statement.GetType().Name -in 'CreateTriggerStatement', 'CreateOrAlterTriggerStatement') {
+        foreach ($name in (Get-MssqlTriggerBatchName @($Statement))) { if ($name) { $names.Add($name) } }
+    }
+    return @($names)
+}
+
+function Assert-MssqlTablePlan([string]$Rel, $Batches, $Comparer, [string]$TableSchema, [string]$TableName) {
+    $mainChildren = [Collections.Generic.List[string]]::new()
+    $deferChildren = [Collections.Generic.List[object]]::new()
+    $mainIndexEvents = [Collections.Generic.List[object]]::new()
+    $mainColumnEvents = [Collections.Generic.List[object]]::new()
+    $tableCreateEvents = [Collections.Generic.List[object]]::new()
+    $ftsEvents = [Collections.Generic.List[object]]::new()
+    $propertyEvents = [Collections.Generic.List[object]]::new()
+    for ($batchIndex = 0; $batchIndex -lt @($Batches).Count; $batchIndex++) {
+        $batch = @($Batches)[$batchIndex]
+        $statements = @($batch.Ast.Statements)
+        for ($statementIndex = 0; $statementIndex -lt $statements.Count; $statementIndex++) {
+            $statement = $statements[$statementIndex]
+            if ($statement -is [Microsoft.SqlServer.TransactSql.ScriptDom.CreateTableStatement]) {
+                $tableCreateEvents.Add([pscustomobject]@{ Batch = $batchIndex; Statement = $statementIndex })
+                foreach ($column in $statement.Definition.ColumnDefinitions) {
+                    $mainColumnEvents.Add([pscustomobject]@{ Batch = $batchIndex; Statement = $statementIndex; Name = $column.ColumnIdentifier.Value })
+                }
+                $constraints = [Collections.Generic.List[object]]::new()
+                foreach ($constraint in $statement.Definition.TableConstraints) { $constraints.Add($constraint) }
+                foreach ($column in $statement.Definition.ColumnDefinitions) { foreach ($constraint in $column.Constraints) { $constraints.Add($constraint) } }
+                foreach ($constraint in $constraints) {
+                    $name = Get-MssqlConstraintName $constraint
+                    if ($name) {
+                        $mainChildren.Add($name)
+                        if ($constraint.GetType().Name -eq 'UniqueConstraintDefinition') {
+                            $mainIndexEvents.Add([pscustomobject]@{ Batch = $batchIndex; Statement = $statementIndex; Name = $name })
+                        }
+                    }
+                }
+                foreach ($index in $statement.Definition.Indexes) {
+                    if ($index.Name -and $index.Name.Value) {
+                        $mainChildren.Add([string]$index.Name.Value)
+                        $mainIndexEvents.Add([pscustomobject]@{ Batch = $batchIndex; Statement = $statementIndex; Name = [string]$index.Name.Value })
+                    }
+                }
+            } elseif ($statement -is [Microsoft.SqlServer.TransactSql.ScriptDom.AlterTableAddTableElementStatement]) {
+                if ($statement.Definition) {
+                    foreach ($column in $statement.Definition.ColumnDefinitions) {
+                        if ($batch.Group -eq 'main') {
+                            $mainColumnEvents.Add([pscustomobject]@{ Batch = $batchIndex; Statement = $statementIndex; Name = $column.ColumnIdentifier.Value })
+                        }
+                    }
+                    foreach ($constraint in $statement.Definition.TableConstraints) {
+                        $name = Get-MssqlConstraintName $constraint
+                        if (!$name) { continue }
+                        if ($batch.Group -eq 'main') {
+                            $mainChildren.Add($name)
+                            if ($constraint.GetType().Name -eq 'UniqueConstraintDefinition') {
+                                $mainIndexEvents.Add([pscustomobject]@{ Batch = $batchIndex; Statement = $statementIndex; Name = $name })
+                            }
+                        } else {
+                            $deferChildren.Add([pscustomobject]@{ Batch = $batchIndex; Statement = $statementIndex; Name = $name })
+                        }
+                    }
+                }
+            } elseif ($statement -is [Microsoft.SqlServer.TransactSql.ScriptDom.CreateIndexStatement]) {
+                if ($statement.Name -and $statement.Name.Value) {
+                    $name = [string]$statement.Name.Value
+                    if ($batch.Group -eq 'main') {
+                        $mainIndexEvents.Add([pscustomobject]@{ Batch = $batchIndex; Statement = $statementIndex; Name = $name })
+                        $mainChildren.Add($name)
+                    } else {
+                        $deferChildren.Add([pscustomobject]@{ Batch = $batchIndex; Statement = $statementIndex; Name = $name })
+                    }
+                }
+            } else {
+                foreach ($name in (Get-MssqlDeclaredChildName $statement)) {
+                    if ($batch.Group -eq 'main') { $mainChildren.Add($name) }
+                    else { $deferChildren.Add([pscustomobject]@{ Batch = $batchIndex; Statement = $statementIndex; Name = $name }) }
+                }
+            }
+            $kind = $statement.GetType().Name
+            if ((Get-MssqlFullTextPhase $kind) -eq 2) {
+                if ($batch.Group -ne 'main') {
+                    throw "Table $TableSchema.$TableName`: Full-Text index batch must remain in the table main file."
+                }
+                $ftsEvents.Add([pscustomobject]@{ Batch = $batchIndex; Statement = $statementIndex; Ast = $statement })
+            }
+            if ($kind -eq 'ExecuteStatement') {
+                $levels = Get-MssqlExtendedPropertyLevel $statement
+                if ($null -ne $levels) {
+                    $propertyEvents.Add([pscustomobject]@{ Batch = $batchIndex; Statement = $statementIndex; Group = $batch.Group; Levels = $levels })
+                }
+            }
+        }
+    }
+    $tableCreated = $null
+    if ($tableCreateEvents.Count) {
+        $tableCreated = @($tableCreateEvents | Sort-Object Batch, Statement)[0]
+    }
+    $ftsCreated = $false
+    foreach ($eventItem in $ftsEvents) {
+        if ($eventItem.Ast -is [Microsoft.SqlServer.TransactSql.ScriptDom.CreateFullTextIndexStatement]) {
+            $keyName = if ($eventItem.Ast.KeyIndexName) { $eventItem.Ast.KeyIndexName.Value } else { $null }
+            if (!$keyName) { throw "Table $TableSchema.$TableName`: Full-Text index has no KEY INDEX." }
+            $available = @($mainIndexEvents | Where-Object {
+                    ($_.Batch -lt $eventItem.Batch -or ($_.Batch -eq $eventItem.Batch -and $_.Statement -lt $eventItem.Statement)) -and
+                    $Comparer.Compare($_.Name, [string]$keyName) -eq 0
+                }).Count -gt 0
+            if (!$available) {
+                throw "Table $TableSchema.$TableName`: Full-Text KEY INDEX '$keyName' must be created earlier in the table main file."
+            }
+            $ftsCreated = $true
+        } else {
+            $onName = $eventItem.Ast.OnName
+            if ($onName) {
+                $ids = @($onName.Identifiers | ForEach-Object Value)
+                if ($ids.Count -and $TableName -and ($Comparer.Compare($ids[-1], $TableName) -ne 0 -or
+                        ($ids.Count -gt 1 -and $TableSchema -and $Comparer.Compare($ids[-2], $TableSchema) -ne 0))) {
+                    throw "Table $TableSchema.$TableName`: ALTER FULLTEXT INDEX targets another table."
+                }
+            }
+            if (!$ftsCreated) {
+                throw "Table $TableSchema.$TableName`: ALTER FULLTEXT INDEX has no earlier CREATE FULLTEXT INDEX in the table main file."
+            }
+        }
+    }
+    foreach ($eventItem in $propertyEvents) {
+        $levels = $eventItem.Levels
+        if ($levels.ContainsKey('@unknown')) {
+            throw "$Rel`: extended property arguments could not be validated; script it with literal level arguments."
+        }
+        $level1Type = if ($levels.ContainsKey('@level1type')) { $levels['@level1type'].Trim().ToUpperInvariant() } else { '' }
+        $level1Name = if ($levels.ContainsKey('@level1name')) { $levels['@level1name'] } else { '' }
+        $level2Type = if ($levels.ContainsKey('@level2type')) { $levels['@level2type'].Trim().ToUpperInvariant() } else { '' }
+        $level2Name = if ($levels.ContainsKey('@level2name')) { $levels['@level2name'] } else { '' }
+        if ($eventItem.Group -eq 'main') {
+            if (!$tableCreated -or $tableCreated.Batch -gt $eventItem.Batch -or
+                ($tableCreated.Batch -eq $eventItem.Batch -and $tableCreated.Statement -gt $eventItem.Statement)) {
+                throw "Table $TableSchema.$TableName`: extended property appears before CREATE TABLE."
+            }
+            if ($level1Type -ne 'TABLE' -or !$TableName -or $Comparer.Compare($level1Name, $TableName) -ne 0 -or
+                $level2Type -notin '', 'COLUMN') {
+                throw "Table $TableSchema.$TableName`: extended property target is not a table/column main target."
+            }
+            if ($level2Type -eq 'COLUMN') {
+                $columnAvailable = @($mainColumnEvents | Where-Object {
+                        ($_.Batch -lt $eventItem.Batch -or ($_.Batch -eq $eventItem.Batch -and $_.Statement -lt $eventItem.Statement)) -and
+                        $Comparer.Compare($_.Name, $level2Name) -eq 0
+                    }).Count -gt 0
+                if (!$columnAvailable) {
+                    throw "Table $TableSchema.$TableName`: extended property targets unknown or not-yet-created column '$level2Name'."
+                }
+            }
+        } else {
+            if ($level2Type -notin 'CONSTRAINT', 'INDEX', 'TRIGGER' -or !$level2Name) {
+                throw "Table $TableSchema.$TableName`: deferred extended property target $level1Type/$level2Type $level1Name.$level2Name cannot be validated."
+            }
+            $inMain = @($mainChildren | Where-Object { $Comparer.Compare($_, $level2Name) -eq 0 }).Count -gt 0
+            $inEarlierDefer = @($deferChildren | Where-Object {
+                    ($_.Batch -lt $eventItem.Batch -or ($_.Batch -eq $eventItem.Batch -and $_.Statement -lt $eventItem.Statement)) -and
+                    $Comparer.Compare($_.Name, $level2Name) -eq 0
+                }).Count -gt 0
+            if (!$inMain -and !$inEarlierDefer) {
+                throw "Table $TableSchema.$TableName`: deferred extended property targets missing or later $($level2Type.ToLowerInvariant()) '$level2Name'."
+            }
+        }
+    }
+}
+
 function Write-MssqlInstall {
     [CmdletBinding()]
     param(
@@ -571,8 +964,16 @@ function Write-MssqlInstall {
     } else {
         [StringComparer]::OrdinalIgnoreCase
     }
+    $identifierComparer = if ($DiagnosticContext -and $DiagnosticContext.PSObject.Properties['IdentifierComparer'] -and $DiagnosticContext.IdentifierComparer) {
+        $DiagnosticContext.IdentifierComparer
+    } elseif ($DiagnosticContext -and $DiagnosticContext.PSObject.Properties['Collation'] -and $DiagnosticContext.Collation -match '_(CS|BIN)') {
+        [StringComparer]::Ordinal
+    } else {
+        [StringComparer]::OrdinalIgnoreCase
+    }
     $usesOwnName = $false
     $hasMemoryOptimizedDdl = $false
+    $tableColumnRefs = [Collections.Generic.List[object]]::new()
     foreach ($entry in $SourceObjects) {
         $rel = $entry.Path
         $folder = $entry.Folder
@@ -592,6 +993,9 @@ function Write-MssqlInstall {
         $ast = Read-MssqlInstallSql -Sql $sql -Parser $parser -Errors ([ref]$errs)
         if (!$hasMemoryOptimizedDdl) { $hasMemoryOptimizedDdl = Test-MssqlMemoryOptimizedDdl $ast }
         if ($errs.Count) {
+            if ($folder -eq 'table') {
+                throw "$rel`: ScriptDom error $($errs[0].Number) at line $($errs[0].Line); table SQL must be parseable so batches can be routed safely."
+            }
             $main.Issues.Add("ScriptDom error $($errs[0].Number) at line $($errs[0].Line). Original SQL included unchanged.") | Out-Null
             $main.Sql.Add($entry.Sql)
             continue
@@ -600,47 +1004,90 @@ function Write-MssqlInstall {
         $stage = @{main = $main }
         $hasTableTriggers = $folder -in @('table', 'view')
         $inlineTriggerNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $tableSchema = $schema
+        $tableName = ''
+        $tableEntries = @()
+        if ($folder -eq 'table') {
+            $identity = Get-MssqlTableIdentity -Ast $ast -FallbackSchema $schema
+            $tableSchema = $identity.Schema
+            $tableName = $identity.Table
+            $tableEntries = @(Get-MssqlTableConstraintEntry $ast)
+        }
+        $allowed = '^(Create(Schema|Table|Procedure|Function|View|Trigger|Index|XmlIndex|SpatialIndex|ColumnStoreIndex|Sequence|Rule|Default|Synonym|XmlSchemaCollection|PartitionFunction|PartitionScheme|TypeTable|TypeUddt|TypeUdt|SecurityPolicy|Role|User)|AlterSecurityPolicy|AlterTable(AddTableElement|ConstraintModification|TriggerModification|AlterColumn|Set)|CreateOrAlterTrigger|AlterTrigger|EnableDisableTrigger|PredicateSet|AlterAuthorization|Execute|Grant|Deny|Revoke|AlterRole)Statement$'
         foreach ($span in (Get-MssqlBatchSpan $sql $ast)) {
             $batch = $span.Ast
             $stmts = @($batch.Statements)
             if (!$stmts.Count) { continue }
-            $groups = @(@(foreach ($stmt in $stmts) {
-                        $kind = $stmt.GetType().Name
-                        $ftPhase = Get-MssqlFullTextPhase $kind
-                        $allowed = '^(Create(Schema|Table|Procedure|Function|View|Trigger|Index|XmlIndex|SpatialIndex|ColumnStoreIndex|Sequence|Rule|Default|Synonym|XmlSchemaCollection|PartitionFunction|PartitionScheme|TypeTable|TypeUddt|TypeUdt|SecurityPolicy|Role|User)|AlterSecurityPolicy|AlterTable(AddTableElement|ConstraintModification|TriggerModification|AlterColumn|Set)|CreateOrAlterTrigger|AlterTrigger|EnableDisableTrigger|PredicateSet|AlterAuthorization|Execute|Grant|Deny|Revoke|AlterRole)Statement$'
-                        if ($kind -notmatch $allowed -and !$ftPhase) {
-                            $main.Issues.Add("Unclassified schema statement: $kind.") | Out-Null
+            if ($folder -eq 'table') {
+                $groups = [Collections.Generic.List[string]]::new()
+                foreach ($stmt in $stmts) {
+                    $kind = $stmt.GetType().Name
+                    $ftPhase = Get-MssqlFullTextPhase $kind
+                    if ($kind -notmatch $allowed -and !$ftPhase) {
+                        $main.Issues.Add("Unclassified schema statement: $kind.") | Out-Null
+                    }
+                    if (($stmt -is [Microsoft.SqlServer.TransactSql.ScriptDom.CreateTableStatement] -or
+                            $stmt -is [Microsoft.SqlServer.TransactSql.ScriptDom.AlterTableAddTableElementStatement]) -and
+                        $stmt.Definition -and $stmt.Definition.ColumnDefinitions.Count) {
+                        $columnVisitor = [MssqlInstallAstVisitor]::new()
+                        $stmt.Accept($columnVisitor)
+                        for ($j = 0; $j -lt $columnVisitor.FunctionTargets.Count; $j++) {
+                            $parts = @($columnVisitor.FunctionTargets[$j].Identifiers | ForEach-Object Value) + @($columnVisitor.Functions[$j])
+                            $tableColumnRefs.Add([pscustomobject]@{ Step = $main; Parts = $parts })
                         }
-                        if ($kind -eq 'CreateTableStatement') {
-                            # Separate foreign keys can run later; do not rewrite inline constraints.
-                            $cs = @($stmt.Definition.TableConstraints) + @(foreach ($col in $stmt.Definition.ColumnDefinitions) { $col.Constraints })
-                            if (@($cs | Where-Object { $_ -is [Microsoft.SqlServer.TransactSql.ScriptDom.ForeignKeyConstraintDefinition] }).Count) {
-                                $main.Issues.Add('Inline foreign key needs a separate ALTER TABLE before this table can be installed.') | Out-Null
+                    }
+                    foreach ($itemGroup in (Get-MssqlTableStatementGroup -Statement $stmt -Parser $parser -Entries $tableEntries -Comparer $identifierComparer -TableSchema $tableSchema -TableName $tableName)) {
+                        if ($itemGroup -ne 'set') { $groups.Add($itemGroup) }
+                    }
+                }
+                $uniqueGroups = @($groups | Sort-Object -Unique)
+                if (!$uniqueGroups.Count) { $group = 'set' }
+                elseif ($uniqueGroups.Count -eq 1) { $group = $uniqueGroups[0] }
+                else {
+                    throw "Mixed table batch in '$rel' combines $($uniqueGroups -join ', '); split it into separate GO batches before export."
+                }
+                $triggerNames = [string[]]@()
+            } else {
+                $groups = @(@(foreach ($stmt in $stmts) {
+                            $kind = $stmt.GetType().Name
+                            $ftPhase = Get-MssqlFullTextPhase $kind
+                            if ($kind -notmatch $allowed -and !$ftPhase) {
+                                $main.Issues.Add("Unclassified schema statement: $kind.") | Out-Null
                             }
-                        }
-                        # Run additional steps after the parent object is created.
-                        if ($main.DdlTrigger) { 'main' }
-                        elseif ($kind -eq 'PredicateSetStatement') { 'set' }
-                        elseif ($kind -in 'GrantStatement', 'DenyStatement', 'RevokeStatement', 'AlterRoleStatement') { 'security' }
-                        elseif ($ftPhase -eq 2) { 'fulltext' }
-                        elseif ($kind -eq 'AlterTableAddTableElementStatement' -and @($stmt.Definition.TableConstraints | Where-Object { $_ -is [Microsoft.SqlServer.TransactSql.ScriptDom.ForeignKeyConstraintDefinition] }).Count) { 'keys' }
-                        elseif ($kind -eq 'AlterTableConstraintModificationStatement') { 'keys' }
-                        elseif ($hasTableTriggers -and $kind -in @('CreateTriggerStatement', 'AlterTableTriggerModificationStatement', 'EnableDisableTriggerStatement')) { 'triggers' }
-                        elseif ($kind -eq 'ExecuteStatement') {
-                            if (Test-MssqlTriggerOrderCall -Statement $stmt -Parser $parser) { 'triggers' } else { 'properties' }
-                        } else { 'main' }
-                    }) | Sort-Object -Unique)
-            # Keep mixed batches intact in the main phase.
-            if ($groups.Count -ne 1) {
-                $main.Issues.Add('Mixed SQL batch kept together; review execution order.') | Out-Null
+                            if ($kind -eq 'CreateTableStatement') {
+                                # Separate foreign keys can run later; do not rewrite inline constraints.
+                                $cs = @($stmt.Definition.TableConstraints) + @(foreach ($col in $stmt.Definition.ColumnDefinitions) { $col.Constraints })
+                                if (@($cs | Where-Object { $_ -is [Microsoft.SqlServer.TransactSql.ScriptDom.ForeignKeyConstraintDefinition] }).Count) {
+                                    $main.Issues.Add('Inline foreign key needs a separate ALTER TABLE before this table can be installed.') | Out-Null
+                                }
+                            }
+                            # Run additional steps after the parent object is created.
+                            if ($main.DdlTrigger) { 'main' }
+                            elseif ($kind -eq 'PredicateSetStatement') { 'set' }
+                            elseif ($kind -in 'GrantStatement', 'DenyStatement', 'RevokeStatement', 'AlterRoleStatement') { 'security' }
+                            elseif ($ftPhase -eq 2) { 'fulltext' }
+                            elseif ($kind -eq 'AlterTableAddTableElementStatement' -and @($stmt.Definition.TableConstraints | Where-Object { $_ -is [Microsoft.SqlServer.TransactSql.ScriptDom.ForeignKeyConstraintDefinition] }).Count) { 'keys' }
+                            elseif ($kind -eq 'AlterTableConstraintModificationStatement') { 'keys' }
+                            elseif ($hasTableTriggers -and $kind -in @('CreateTriggerStatement', 'AlterTableTriggerModificationStatement', 'EnableDisableTriggerStatement')) { 'triggers' }
+                            elseif ($kind -eq 'ExecuteStatement') {
+                                if (Test-MssqlTriggerOrderCall -Statement $stmt -Parser $parser) { 'triggers' } else { 'properties' }
+                            } else { 'main' }
+                        }) | Sort-Object -Unique)
+                # Keep mixed batches intact in the main phase.
+                if ($groups.Count -ne 1) {
+                    $main.Issues.Add('Mixed SQL batch kept together; review execution order.') | Out-Null
+                }
+                $group = if ($groups.Count -eq 1) { $groups[0] }else { 'main' }
+                $triggerNames = [string[]]@(if ($hasTableTriggers) { Get-MssqlTriggerBatchName $stmts })
+                if ($group -eq 'main') { $inlineTriggerNames.UnionWith($triggerNames) }
             }
-            $group = if ($groups.Count -eq 1) { $groups[0] }else { 'main' }
-            $triggerNames = [string[]]@(if ($hasTableTriggers) { Get-MssqlTriggerBatchName $stmts })
-            if ($group -eq 'main') { $inlineTriggerNames.UnionWith($triggerNames) }
             $main.Batches.Add([pscustomobject]@{Group = $group; Ast = $batch; Text = $span.Text; Start = $span.Start; HasGo = $span.HasGo; TriggerNames = $triggerNames })
         }
         $fileBatches = @($main.Batches.ToArray())
         $main.Batches.Clear()
+        if ($folder -eq 'table') {
+            Assert-MssqlTablePlan -Rel $rel -Batches $fileBatches -Comparer $identifierComparer -TableSchema $tableSchema -TableName $tableName
+        }
         if ($inlineTriggerNames.Count) {
             # A batch naming several triggers links their ordering. An ALL operation links every trigger.
             $candidates = @($fileBatches | Where-Object { $_.Group -eq 'triggers' })
@@ -725,6 +1172,16 @@ function Write-MssqlInstall {
             $n.Sql.Add($text)
         }
     }
+    foreach ($refItem in $tableColumnRefs) {
+        if ($refItem.Parts.Count -lt 2) { continue }
+        $schemaPart = $refItem.Parts[-2].Replace(']', ']]')
+        $objectPart = $refItem.Parts[-1].Replace(']', ']]')
+        $key = 'object' + "[$schemaPart].[$objectPart]".ToUpperInvariant()
+        $found = @($declaredNames | Where-Object Key -EQ $key)
+        if ($found.Count -and !@($found | Where-Object { $_.Step.Phase -eq 'main' -and $_.Step.SourceRank -lt $refItem.Step.SourceRank }).Count) {
+            throw "$($refItem.Step.Path): column-producing DDL depends on $($refItem.Parts[-2]).$($refItem.Parts[-1]), whose main object is not created earlier in the SMO source order."
+        }
+    }
     foreach ($warning in (Get-MssqlCaseDistinctNameWarning $declaredNames)) {
         $warning.Step.Issues.Add($warning.Text) | Out-Null
     }
@@ -734,8 +1191,15 @@ function Write-MssqlInstall {
         foreach ($permission in $DatabasePermissions) { $permissionStep.Sql.Add("$permission`nGO`n") }
         $nodes.Add($permissionStep)
     }
-    $hasFullTextIndex = @($nodes | Where-Object Phase -EQ 'fulltext').Count -gt 0
-    $phaseOrder = @{ main = 0; fulltext = 0; keys = 1; triggers = 2; properties = 3; security = 4 }
+    $hasFullTextIndex = $false
+    foreach ($n in $nodes) {
+        foreach ($batch in $n.Batches) {
+            foreach ($stmt in $batch.Ast.Statements) {
+                if ((Get-MssqlFullTextPhase $stmt.GetType().Name) -eq 2) { $hasFullTextIndex = $true }
+            }
+        }
+    }
+    $phaseOrder = @{ main = 0; fulltext = 0; keys = 1; defer = 1; triggers = 2; properties = 3; security = 4 }
     $ordered = @($nodes | Sort-Object DdlTrigger, { $phaseOrder[$_.Phase] }, SourceRank, @{Expression = { $_.Phase -eq 'fulltext' } })
     $warnings = @($ordered | Where-Object { $_.Issues.Count } | Sort-Object Path, Phase)
     $install = Join-Path $root 'Install.sql'
@@ -750,7 +1214,7 @@ function Write-MssqlInstall {
     foreach ($file in ($nodes | Group-Object Path)) {
         $late = @($file.Group | Where-Object Phase -NE 'main')
         foreach ($n in $file.Group) {
-            $path = if ($n.Phase -eq 'main') { $n.Path }else { [IO.Path]::ChangeExtension($n.Path, "$($n.Phase).sql") }
+            $path = if ($n.Phase -eq 'main') { $n.Path } elseif ($n.Phase -eq 'defer') { $n.Path + '.defer' } else { [IO.Path]::ChangeExtension($n.Path, "$($n.Phase).sql") }
             $abs = Join-Path $root $path
             $original = $n.Original
             $body = ($n.Sql -join '').TrimStart([char[]]"`r`n")

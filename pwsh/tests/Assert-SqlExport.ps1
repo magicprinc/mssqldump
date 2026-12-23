@@ -13,12 +13,12 @@ function Assert-SqlExport([string]$Expected, [string]$Actual) {
     if (!(Test-Path -LiteralPath $Expected -PathType Container)) {
         throw "Missing reference SQL export: $Expected"
     }
-    $files = @(Get-ChildItem -LiteralPath $Expected -Force -Recurse -File -Filter '*.sql')
+    $files = @(Get-ChildItem -LiteralPath $Expected -Force -Recurse -File | Where-Object { $_.Name -like '*.sql' -or $_.Name -like '*.sql.defer' })
     if (!$files.Count) { throw "Reference SQL export is empty: $Expected" }
 
     $separator = [IO.Path]::DirectorySeparatorChar
     $remaining = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
-    foreach ($file in (Get-ChildItem -LiteralPath $Actual -Force -Recurse -File -Filter '*.sql')) {
+    foreach ($file in (Get-ChildItem -LiteralPath $Actual -Force -Recurse -File | Where-Object { $_.Name -like '*.sql' -or $_.Name -like '*.sql.defer' })) {
         $path = [IO.Path]::GetRelativePath($Actual, $file.FullName).Replace($separator, [char]'/')
         $remaining.Add($path, $file.FullName)
     }

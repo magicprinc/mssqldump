@@ -1079,6 +1079,532 @@ def _group_nodes_by_path(nodes: Sequence[InstallStep]) -> list[tuple[str, list[I
     return list(grouped.items())
 
 
+_EXTENDED_PROPERTY_PROCEDURES = {
+    "sp_addextendedproperty",
+    "sp_updateextendedproperty",
+    "sp_dropextendedproperty",
+}
+
+
+def _has_external_function_reference(
+    fragment: Any,
+    column_names: set[str] | None = None,
+) -> bool:
+    info = collect_ast(fragment)
+    if info.remote:
+        return True
+    folded_columns = {name.casefold() for name in column_names or ()}
+    for target in info.function_targets:
+        identifiers = [identifier.Value for identifier in target.Identifiers]
+        if folded_columns and len(identifiers) == 1 and identifiers[0].casefold() in folded_columns:
+            continue
+        return True
+    return False
+
+
+def _constraint_definition_phase(
+    constraint: Any,
+    column_names: set[str] | None = None,
+) -> tuple[str, bool]:
+    """Return (defer or main phase, eligible for CHECK/NOCHECK CONSTRAINT ALL)."""
+    kind = constraint.GetType().Name
+    if kind in {"ForeignKeyConstraintDefinition", "GraphConnectionConstraintDefinition"}:
+        return "defer", True
+    if kind == "CheckConstraintDefinition":
+        return (
+            "defer" if _has_external_function_reference(constraint, column_names) else "main"
+        ), True
+    if kind == "DefaultConstraintDefinition":
+        return (
+            "defer" if _has_external_function_reference(constraint, column_names) else "main"
+        ), False
+    if kind == "UniqueConstraintDefinition":
+        return "main", False
+    return "defer", False
+
+
+def _constraint_name(constraint: Any) -> str | None:
+    identifier = getattr(constraint, "ConstraintIdentifier", None)
+    value = getattr(identifier, "Value", None)
+    return str(value) if value else None
+
+
+def _table_constraint_entries(ast: Any, sd: Any) -> list[dict[str, Any]]:
+    statements = _all_statements(ast)
+    column_names: set[str] = set()
+    for statement in statements:
+        definition = getattr(statement, "Definition", None)
+        if definition is not None and isinstance(
+            statement,
+            (sd.CreateTableStatement, sd.AlterTableAddTableElementStatement),
+        ):
+            for column in definition.ColumnDefinitions:
+                column_names.add(column.ColumnIdentifier.Value)
+    entries: list[dict[str, Any]] = []
+    for statement in statements:
+        candidates: list[tuple[Any, bool]] = []
+        if isinstance(statement, sd.CreateTableStatement) and statement.Definition is not None:
+            candidates.extend(
+                (constraint, True) for constraint in statement.Definition.TableConstraints
+            )
+            for column in statement.Definition.ColumnDefinitions:
+                candidates.extend((constraint, True) for constraint in column.Constraints)
+        elif isinstance(statement, sd.AlterTableAddTableElementStatement):
+            definition = statement.Definition
+            if definition is not None:
+                candidates.extend((constraint, False) for constraint in definition.TableConstraints)
+                for column in definition.ColumnDefinitions:
+                    candidates.extend((constraint, True) for constraint in column.Constraints)
+        for constraint, physically_main in candidates:
+            name = _constraint_name(constraint)
+            phase, eligible = _constraint_definition_phase(constraint, column_names)
+            if physically_main and constraint.GetType().Name not in {
+                "ForeignKeyConstraintDefinition",
+                "GraphConnectionConstraintDefinition",
+            }:
+                phase = "main"
+            entries.append(
+                {
+                    "name": name,
+                    "phase": phase,
+                    "eligible": eligible,
+                    "kind": constraint.GetType().Name,
+                },
+            )
+    return entries
+
+
+def _table_identity(ast: Any, sd: Any, fallback_schema: str) -> tuple[str, str]:
+    for statement in _all_statements(ast):
+        if isinstance(statement, sd.CreateTableStatement):
+            identifiers = [
+                identifier.Value for identifier in statement.SchemaObjectName.Identifiers
+            ]
+            if identifiers:
+                table = identifiers[-1]
+                schema = identifiers[-2] if len(identifiers) > 1 else fallback_schema
+                return schema, table
+    return fallback_schema, ""
+
+
+def _extended_property_levels(statement: Any, sd: Any) -> dict[str, str] | None:
+    """Return lower-case extended property parameters, or None for non-property EXEC."""
+    spec = getattr(statement, "ExecuteSpecification", None)
+    if spec is None or getattr(spec, "Variable", None) is not None:
+        return None
+    if (
+        getattr(spec, "ExecuteContext", None) is not None
+        or getattr(spec, "LinkedServer", None) is not None
+    ):
+        return None
+    if len(statement.Options):
+        return None
+    entity = getattr(spec, "ExecutableEntity", None)
+    if not isinstance(entity, sd.ExecutableProcedureReference):
+        return None
+    procedure_reference = getattr(entity, "ProcedureReference", None)
+    procedure = getattr(procedure_reference, "ProcedureReference", None)
+    if procedure is None:
+        return None
+    name = getattr(procedure, "Name", None)
+    if name is None:
+        return None
+    identifiers = [identifier.Value for identifier in name.Identifiers]
+    if not identifiers:
+        return None
+    base = identifiers[-1].lower()
+    if base not in _EXTENDED_PROPERTY_PROCEDURES:
+        return None
+    if len(identifiers) > 2 or (
+        len(identifiers) == 2 and identifiers[0].lower() not in {"sys", "dbo"}
+    ):
+        return None
+    if procedure.FragmentLength != name.FragmentLength:
+        return None
+    levels: dict[str, str] = {}
+    for parameter in entity.Parameters:
+        if getattr(parameter, "Variable", None) is None or parameter.IsOutput:
+            levels["@unknown"] = "1"
+            continue
+        key = parameter.Variable.Name.lower()
+        value = parameter.ParameterValue
+        if isinstance(value, sd.StringLiteral):
+            levels[key] = value.Value
+        elif isinstance(value, sd.NullLiteral):
+            levels[key] = ""
+        elif key in {
+            "@level0type",
+            "@level1type",
+            "@level1name",
+            "@level2type",
+            "@level2name",
+        }:
+            levels["@unknown"] = "1"
+    return levels
+
+
+def _extended_property_phase(
+    statement: Any,
+    sd: Any,
+    table_name: str,
+    comparer: Any,
+) -> str:
+    levels = _extended_property_levels(statement, sd)
+    if levels is None:
+        return "defer"
+    if "@unknown" in levels:
+        return "defer"
+    level1_type = levels.get("@level1type", "").strip().upper()
+    level1_name = levels.get("@level1name", "")
+    level2_type = levels.get("@level2type", "").strip().upper()
+    if (
+        level1_type == "TABLE"
+        and table_name
+        and _compare_names(comparer, level1_name, table_name) == 0
+        and level2_type in {"", "COLUMN"}
+    ):
+        return "main"
+    return "defer"
+
+
+def _table_statement_groups(
+    statement: Any,
+    sd: Any,
+    parser: Any,
+    entries: list[dict[str, Any]],
+    comparer: Any,
+    table_schema: str,
+    table_name: str,
+) -> set[str]:
+    kind = statement.GetType().Name
+    if kind == "PredicateSetStatement":
+        return {"set"}
+    if kind in {"GrantStatement", "DenyStatement", "RevokeStatement", "AlterRoleStatement"}:
+        return {"security"}
+    if kind == "CreateTableStatement":
+        definition = statement.Definition
+        constraints = list(definition.TableConstraints)
+        for column in definition.ColumnDefinitions:
+            constraints.extend(column.Constraints)
+        if any(
+            item.GetType().Name
+            in {"ForeignKeyConstraintDefinition", "GraphConnectionConstraintDefinition"}
+            for item in constraints
+        ):
+            raise MssqlDumpError(
+                f"Table {table_schema}.{table_name}: inline cross-table foreign key cannot be "
+                "exported safely; script it as a separate ALTER TABLE batch.",
+            )
+        return {"main"}
+    if kind == "AlterTableAddTableElementStatement":
+        groups: set[str] = set()
+        definition = statement.Definition
+        if definition is not None:
+            if len(definition.ColumnDefinitions):
+                groups.add("main")
+            for column in definition.ColumnDefinitions:
+                for constraint in column.Constraints:
+                    phase, _ = _constraint_definition_phase(constraint)
+                    if phase == "defer":
+                        groups.add("defer")
+            for constraint in definition.TableConstraints:
+                phase, _ = _constraint_definition_phase(constraint)
+                groups.add(phase)
+        return groups or {"main"}
+    if kind == "AlterTableConstraintModificationStatement":
+        if statement.All:
+            eligible = [entry for entry in entries if entry["eligible"]]
+            phases = {entry["phase"] for entry in eligible}
+        else:
+            phases = set()
+            names = [identifier.Value for identifier in statement.ConstraintNames]
+            if not names:
+                raise MssqlDumpError(
+                    f"Table {table_schema}.{table_name}: CHECK/NOCHECK CONSTRAINT has no target.",
+                )
+            for name in names:
+                matches = [
+                    entry
+                    for entry in entries
+                    if entry["name"] is not None
+                    and _compare_names(comparer, entry["name"], name) == 0
+                ]
+                if not matches:
+                    raise MssqlDumpError(
+                        f"Table {table_schema}.{table_name}: constraint {name!r} in "
+                        "CHECK/NOCHECK CONSTRAINT was not declared in the table export.",
+                    )
+                phases.update(entry["phase"] for entry in matches)
+        if len(phases) > 1:
+            raise MssqlDumpError(
+                f"Table {table_schema}.{table_name}: CHECK/NOCHECK CONSTRAINT ALL/names span "
+                "both main and deferred constraints; split or regenerate the batch.",
+            )
+        return phases or {"main"}
+    if kind in {
+        "CreateTriggerStatement",
+        "CreateOrAlterTriggerStatement",
+        "AlterTriggerStatement",
+        "AlterTableTriggerModificationStatement",
+        "EnableDisableTriggerStatement",
+    }:
+        return {"defer"}
+    if kind == "ExecuteStatement":
+        if is_mssql_trigger_order_call(statement, parser):
+            return {"defer"}
+        if _extended_property_levels(statement, sd) is not None:
+            return {_extended_property_phase(statement, sd, table_name, comparer)}
+        return {"defer"}
+    if full_text_phase(kind) == 2:
+        return {"main"}
+    if kind == "CreateIndexStatement" and _has_external_function_reference(statement):
+        return {"defer"}
+    return {"main"}
+
+
+def _declared_child_names(statement: Any, sd: Any) -> list[tuple[str, str]]:
+    names: list[tuple[str, str]] = []
+    kind = statement.GetType().Name
+    if isinstance(statement, sd.CreateTableStatement) and statement.Definition is not None:
+        constraints = list(statement.Definition.TableConstraints)
+        for column in statement.Definition.ColumnDefinitions:
+            constraints.extend(column.Constraints)
+        for constraint in constraints:
+            name = _constraint_name(constraint)
+            if name:
+                names.append(("CONSTRAINT", name))
+        for index in statement.Definition.Indexes:
+            name = getattr(index, "Name", None)
+            if name is not None and getattr(name, "Value", None):
+                names.append(("INDEX", str(name.Value)))
+    elif isinstance(statement, sd.AlterTableAddTableElementStatement) and statement.Definition:
+        constraints = list(statement.Definition.TableConstraints)
+        for column in statement.Definition.ColumnDefinitions:
+            constraints.extend(column.Constraints)
+        for constraint in constraints:
+            name = _constraint_name(constraint)
+            if name:
+                names.append(("CONSTRAINT", name))
+    elif kind in {
+        "CreateIndexStatement",
+        "CreateXmlIndexStatement",
+        "CreateSpatialIndexStatement",
+        "CreateColumnStoreIndexStatement",
+    }:
+        name = getattr(statement, "Name", None)
+        if name is not None and getattr(name, "Value", None):
+            names.append(("INDEX", str(name.Value)))
+    elif kind in {"CreateTriggerStatement", "CreateOrAlterTriggerStatement"}:
+        for name in get_trigger_batch_names([statement]):
+            if name:
+                names.append(("TRIGGER", name))
+    return names
+
+
+def _validate_table_plan(
+    rel: str,
+    batches: Sequence[InstallBatch],
+    sd: Any,
+    comparer: Any,
+    table_schema: str,
+    table_name: str,
+) -> None:
+    main_children: list[tuple[str, str]] = []
+    defer_children: list[tuple[int, int, str, str]] = []
+    main_index_events: list[tuple[int, int, str]] = []
+    main_column_events: list[tuple[int, int, str]] = []
+    table_create_events: list[tuple[int, int]] = []
+    fts_events: list[tuple[int, int, Any]] = []
+    property_events: list[tuple[int, int, str, dict[str, str], InstallBatch]] = []
+
+    for batch_index, batch in enumerate(batches):
+        for statement_index, statement in enumerate(batch.ast.Statements):
+            if isinstance(statement, sd.CreateTableStatement):
+                table_create_events.append((batch_index, statement_index))
+                for column in statement.Definition.ColumnDefinitions:
+                    main_column_events.append(
+                        (batch_index, statement_index, column.ColumnIdentifier.Value),
+                    )
+                constraints = list(statement.Definition.TableConstraints)
+                for column in statement.Definition.ColumnDefinitions:
+                    constraints.extend(column.Constraints)
+                for constraint in constraints:
+                    name = _constraint_name(constraint)
+                    if name:
+                        main_children.append(("CONSTRAINT", name))
+                        if constraint.GetType().Name == "UniqueConstraintDefinition":
+                            main_index_events.append((batch_index, statement_index, name))
+                for index in statement.Definition.Indexes:
+                    name = getattr(getattr(index, "Name", None), "Value", None)
+                    if name:
+                        main_children.append(("INDEX", str(name)))
+                        main_index_events.append((batch_index, statement_index, str(name)))
+            elif isinstance(statement, sd.AlterTableAddTableElementStatement):
+                definition = statement.Definition
+                if definition is not None:
+                    for column in definition.ColumnDefinitions:
+                        if batch.group == "main":
+                            main_column_events.append(
+                                (batch_index, statement_index, column.ColumnIdentifier.Value),
+                            )
+                    constraints = list(definition.TableConstraints)
+                    for column in definition.ColumnDefinitions:
+                        constraints.extend(column.Constraints)
+                    for constraint in constraints:
+                        name = _constraint_name(constraint)
+                        if not name:
+                            continue
+                        if batch.group == "main":
+                            main_children.append(("CONSTRAINT", name))
+                            if constraint.GetType().Name == "UniqueConstraintDefinition":
+                                main_index_events.append((batch_index, statement_index, name))
+                        else:
+                            defer_children.append(
+                                (batch_index, statement_index, "CONSTRAINT", name)
+                            )
+            elif isinstance(statement, sd.CreateIndexStatement):
+                name = getattr(getattr(statement, "Name", None), "Value", None)
+                on_name = getattr(getattr(statement, "OnName", None), "Identifiers", None)
+                on_table = (
+                    on_name[len(on_name) - 1].Value
+                    if on_name is not None and len(on_name)
+                    else table_name
+                )
+                if name and _compare_names(comparer, on_table, table_name) == 0:
+                    if batch.group == "main":
+                        main_index_events.append((batch_index, statement_index, str(name)))
+                        main_children.append(("INDEX", str(name)))
+                    else:
+                        defer_children.append((batch_index, statement_index, "INDEX", str(name)))
+            else:
+                child_names = _declared_child_names(statement, sd)
+                for child_kind, name in child_names:
+                    if batch.group == "main":
+                        main_children.append((child_kind, name))
+                    else:
+                        defer_children.append((batch_index, statement_index, child_kind, name))
+
+            kind = statement.GetType().Name
+            if full_text_phase(kind) == 2:
+                if batch.group != "main":
+                    raise MssqlDumpError(
+                        f"Table {table_schema}.{table_name}: Full-Text index batch must remain in "
+                        "the table main file.",
+                    )
+                fts_events.append((batch_index, statement_index, statement))
+            if kind == "ExecuteStatement":
+                levels = _extended_property_levels(statement, sd)
+                if levels is not None:
+                    property_events.append(
+                        (batch_index, statement_index, batch.group, levels, batch),
+                    )
+
+    table_created: tuple[int, int] | None = None
+    if table_create_events:
+        table_created = min(table_create_events)
+    fts_created = False
+    for batch_index, statement_index, statement in fts_events:
+        kind = statement.GetType().Name
+        if kind == "CreateFullTextIndexStatement":
+            key_name = getattr(getattr(statement, "KeyIndexName", None), "Value", None)
+            if not key_name:
+                raise MssqlDumpError(
+                    f"Table {table_schema}.{table_name}: Full-Text index has no KEY INDEX.",
+                )
+            available = any(
+                (bi, si) < (batch_index, statement_index)
+                and _compare_names(comparer, name, str(key_name)) == 0
+                for bi, si, name in main_index_events
+            )
+            if not available:
+                raise MssqlDumpError(
+                    f"Table {table_schema}.{table_name}: Full-Text KEY INDEX {key_name!r} "
+                    "must be created earlier in the table main file.",
+                )
+            fts_created = True
+        else:
+            on_name = getattr(statement, "OnName", None)
+            identifiers = (
+                [identifier.Value for identifier in on_name.Identifiers] if on_name else []
+            )
+            if (
+                identifiers
+                and table_name
+                and (
+                    _compare_names(comparer, identifiers[-1], table_name) != 0
+                    or (
+                        len(identifiers) > 1
+                        and table_schema
+                        and _compare_names(comparer, identifiers[-2], table_schema) != 0
+                    )
+                )
+            ):
+                raise MssqlDumpError(
+                    f"Table {table_schema}.{table_name}: ALTER FULLTEXT INDEX targets another table.",
+                )
+            if not fts_created:
+                raise MssqlDumpError(
+                    f"Table {table_schema}.{table_name}: ALTER FULLTEXT INDEX has no earlier "
+                    "CREATE FULLTEXT INDEX in the table main file.",
+                )
+
+    for batch_index, statement_index, group, levels, _batch in property_events:
+        if "@unknown" in levels:
+            raise MssqlDumpError(
+                f"{rel}: extended property arguments could not be validated; "
+                "script it with literal level arguments.",
+            )
+        level1_type = levels.get("@level1type", "").strip().upper()
+        level1_name = levels.get("@level1name", "")
+        level2_type = levels.get("@level2type", "").strip().upper()
+        level2_name = levels.get("@level2name", "")
+        if group == "main":
+            if table_created is None or table_created > (batch_index, statement_index):
+                raise MssqlDumpError(
+                    f"Table {table_schema}.{table_name}: extended property appears before CREATE TABLE.",
+                )
+            if (
+                level1_type != "TABLE"
+                or not table_name
+                or _compare_names(comparer, level1_name, table_name) != 0
+                or level2_type not in {"", "COLUMN"}
+            ):
+                raise MssqlDumpError(
+                    f"Table {table_schema}.{table_name}: extended property target is not a "
+                    "table/column main target.",
+                )
+            if level2_type == "COLUMN" and not any(
+                (bi, si) < (batch_index, statement_index)
+                and _compare_names(comparer, name, level2_name) == 0
+                for bi, si, name in main_column_events
+            ):
+                raise MssqlDumpError(
+                    f"Table {table_schema}.{table_name}: extended property targets unknown or "
+                    f"not-yet-created column {level2_name!r}.",
+                )
+        else:
+            if level2_type not in {"CONSTRAINT", "INDEX", "TRIGGER"} or not level2_name:
+                raise MssqlDumpError(
+                    f"Table {table_schema}.{table_name}: deferred extended property target "
+                    f"{level1_type}/{level2_type} {level1_name}.{level2_name} cannot be validated.",
+                )
+            in_main = any(
+                child_kind == level2_type and _compare_names(comparer, name, level2_name) == 0
+                for child_kind, name in main_children
+            )
+            in_earlier_defer = any(
+                (bi, si) < (batch_index, statement_index)
+                and child_kind == level2_type
+                and _compare_names(comparer, name, level2_name) == 0
+                for bi, si, child_kind, name in defer_children
+            )
+            if not (in_main or in_earlier_defer):
+                raise MssqlDumpError(
+                    f"Table {table_schema}.{table_name}: deferred extended property targets "
+                    f"missing or later {level2_type.lower()} {level2_name!r}.",
+                )
+
+
 def write_mssql_install(
     *,
     dump_path: str | os.PathLike[str],
@@ -1095,7 +1621,13 @@ def write_mssql_install(
     root = str(Path(dump_path).resolve(strict=True))
     parser = sd.TSql160Parser(True)
     comparer = diagnostic_context.database_name_comparer if diagnostic_context is not None else None
+    identifier_comparer = (
+        diagnostic_context.identifier_comparer
+        if diagnostic_context is not None and diagnostic_context.identifier_comparer is not None
+        else comparer
+    )
     nodes: list[InstallStep] = []
+    table_column_refs: list[tuple[InstallStep, list[str]]] = []
     uses_own_name = False
     has_memory_optimized_ddl = False
 
@@ -1131,6 +1663,11 @@ def write_mssql_install(
         if not has_memory_optimized_ddl:
             has_memory_optimized_ddl = is_memory_optimized_ddl(ast)
         if errors:
+            if folder == "table":
+                raise MssqlDumpError(
+                    f"{rel}: ScriptDom error {errors[0].Number} at line {errors[0].Line}; "
+                    "table SQL must be parseable so batches can be routed safely.",
+                )
             main.issues.add(
                 f"ScriptDom error {errors[0].Number} at line {errors[0].Line}. Original SQL "
                 "included unchanged.",
@@ -1141,76 +1678,146 @@ def write_mssql_install(
         stage: dict[str, InstallStep] = {"main": main}
         has_table_triggers = folder in {"table", "view"}
         inline_trigger_names: set[str] = set()
+        table_schema = schema
+        table_name = ""
+        table_entries: list[dict[str, Any]] = []
+        if folder == "table":
+            table_schema, table_name = _table_identity(ast, sd, schema)
+            table_entries = _table_constraint_entries(ast, sd)
         for span in get_mssql_batch_span(sql, ast):
             batch = span.ast
             statements = list(batch.Statements)
             if not statements:
                 continue
             groups: set[str] = set()
-            for statement in statements:
-                kind = statement.GetType().Name
-                ft_phase = full_text_phase(kind)
-                if not allowed_statement.match(kind) and not ft_phase:
-                    main.issues.add(f"Unclassified schema statement: {kind}.")
-                if kind == "CreateTableStatement":
-                    constraints = list(statement.Definition.TableConstraints)
-                    for column in statement.Definition.ColumnDefinitions:
-                        constraints.extend(column.Constraints)
-                    if any(
-                        isinstance(item, sd.ForeignKeyConstraintDefinition) for item in constraints
+            if folder == "table":
+                for statement in statements:
+                    kind = statement.GetType().Name
+                    ft_phase = full_text_phase(kind)
+                    if not allowed_statement.match(kind) and not ft_phase:
+                        main.issues.add(f"Unclassified schema statement: {kind}.")
+                    if isinstance(
+                        statement,
+                        (sd.CreateTableStatement, sd.AlterTableAddTableElementStatement),
                     ):
-                        main.issues.add(
-                            "Inline foreign key needs a separate ALTER TABLE before this table "
-                            "can be installed.",
-                        )
-                if main.ddl_trigger:
-                    group = "main"
-                elif kind == "PredicateSetStatement":
+                        definition = getattr(statement, "Definition", None)
+                        if definition is not None and len(definition.ColumnDefinitions):
+                            info = collect_ast(statement)
+                            own_name = getattr(statement, "SchemaObjectName", None)
+                            own_ids = (
+                                [identifier.Value for identifier in own_name.Identifiers]
+                                if own_name is not None
+                                else []
+                            )
+                            own_schema = own_ids[-2] if len(own_ids) > 1 else table_schema
+                            own_table = own_ids[-1] if own_ids else table_name
+                            for reference in info.names:
+                                parts = [identifier.Value for identifier in reference.Identifiers]
+                                if len(parts) < 2:
+                                    continue
+                                if (
+                                    len(parts) == 2
+                                    and parts[0].casefold() == (own_schema or "").casefold()
+                                    and parts[1].casefold() == own_table.casefold()
+                                ):
+                                    continue
+                                table_column_refs.append((main, parts))
+                            for index, target in enumerate(info.function_targets):
+                                parts = [identifier.Value for identifier in target.Identifiers]
+                                parts.append(info.functions[index])
+                                table_column_refs.append((main, parts))
+                    groups.update(
+                        _table_statement_groups(
+                            statement,
+                            sd,
+                            parser,
+                            table_entries,
+                            identifier_comparer,
+                            table_schema,
+                            table_name,
+                        ),
+                    )
+                groups.discard("set")
+                if not groups:
                     group = "set"
-                elif kind in {
-                    "GrantStatement",
-                    "DenyStatement",
-                    "RevokeStatement",
-                    "AlterRoleStatement",
-                }:
-                    group = "security"
-                elif ft_phase == 2:
-                    group = "fulltext"
-                elif (
-                    kind == "AlterTableAddTableElementStatement"
-                    and any(
-                        isinstance(item, sd.ForeignKeyConstraintDefinition)
-                        for item in statement.Definition.TableConstraints
-                    )
-                ) or kind == "AlterTableConstraintModificationStatement":
-                    group = "keys"
-                elif has_table_triggers and kind in {
-                    "CreateTriggerStatement",
-                    "AlterTableTriggerModificationStatement",
-                    "EnableDisableTriggerStatement",
-                }:
-                    group = "triggers"
-                elif kind == "ExecuteStatement":
-                    group = (
-                        "triggers"
-                        if is_mssql_trigger_order_call(statement, parser)
-                        else "properties"
-                    )
+                elif len(groups) == 1:
+                    group = next(iter(groups))
                 else:
-                    group = "main"
-                groups.add(group)
-            if len(groups) != 1:
-                main.issues.add("Mixed SQL batch kept together; review execution order.")
-            group = next(iter(groups)) if len(groups) == 1 else "main"
-            trigger_names = get_trigger_batch_names(statements) if has_table_triggers else []
-            if group == "main":
-                inline_trigger_names.update(name.casefold() for name in trigger_names)
+                    raise MssqlDumpError(
+                        f"Mixed table batch in '{rel}' combines {sorted(groups)}; split it into "
+                        "separate GO batches before export.",
+                    )
+                trigger_names: list[str] = []
+            else:
+                for statement in statements:
+                    kind = statement.GetType().Name
+                    ft_phase = full_text_phase(kind)
+                    if not allowed_statement.match(kind) and not ft_phase:
+                        main.issues.add(f"Unclassified schema statement: {kind}.")
+                    if kind == "CreateTableStatement":
+                        constraints = list(statement.Definition.TableConstraints)
+                        for column in statement.Definition.ColumnDefinitions:
+                            constraints.extend(column.Constraints)
+                        if any(
+                            isinstance(item, sd.ForeignKeyConstraintDefinition)
+                            for item in constraints
+                        ):
+                            main.issues.add(
+                                "Inline foreign key needs a separate ALTER TABLE before this "
+                                "table can be installed.",
+                            )
+                    if main.ddl_trigger:
+                        group = "main"
+                    elif kind == "PredicateSetStatement":
+                        group = "set"
+                    elif kind in {
+                        "GrantStatement",
+                        "DenyStatement",
+                        "RevokeStatement",
+                        "AlterRoleStatement",
+                    }:
+                        group = "security"
+                    elif ft_phase == 2:
+                        group = "fulltext"
+                    elif (
+                        kind == "AlterTableAddTableElementStatement"
+                        and any(
+                            isinstance(item, sd.ForeignKeyConstraintDefinition)
+                            for item in statement.Definition.TableConstraints
+                        )
+                    ) or kind == "AlterTableConstraintModificationStatement":
+                        group = "keys"
+                    elif has_table_triggers and kind in {
+                        "CreateTriggerStatement",
+                        "AlterTableTriggerModificationStatement",
+                        "EnableDisableTriggerStatement",
+                    }:
+                        group = "triggers"
+                    elif kind == "ExecuteStatement":
+                        group = (
+                            "triggers"
+                            if is_mssql_trigger_order_call(statement, parser)
+                            else "properties"
+                        )
+                    else:
+                        group = "main"
+                    groups.add(group)
+                if len(groups) != 1:
+                    main.issues.add("Mixed SQL batch kept together; review execution order.")
+                group = next(iter(groups)) if len(groups) == 1 else "main"
+                trigger_names = get_trigger_batch_names(statements) if has_table_triggers else []
+                if group == "main":
+                    inline_trigger_names.update(name.casefold() for name in trigger_names)
             main.batches.append(
                 InstallBatch(group, batch, span.text, span.start, span.has_go, trigger_names),
             )
 
         file_batches = list(main.batches)
         main.batches.clear()
+        if folder == "table":
+            _validate_table_plan(
+                rel, file_batches, sd, identifier_comparer, table_schema, table_name
+            )
         if inline_trigger_names:
             candidates = [batch for batch in file_batches if batch.group == "triggers"]
             previous_count = -1
@@ -1309,6 +1916,23 @@ def write_mssql_install(
                 text += "\n"
             node.sql.append(text)
 
+    for step, parts in table_column_refs:
+        if len(parts) < 2:
+            continue
+        schema_part = parts[-2].replace("]", "]]")
+        object_part = parts[-1].replace("]", "]]")
+        suffix = f"[{schema_part}].[{object_part}]".upper()
+        keys = {"object" + suffix, "type" + suffix}
+        matches = [entry for entry in declared_names if entry.key in keys]
+        if matches and not any(
+            entry.step.phase == "main" and entry.step.source_rank < step.source_rank
+            for entry in matches
+        ):
+            raise MssqlDumpError(
+                f"{step.path}: column-producing DDL depends on {parts[-2]}.{parts[-1]}, "
+                "whose main object is not created earlier in the SMO source order.",
+            )
+
     for warning_text, step in _case_distinct_name_warnings(declared_names):
         step.issues.add(warning_text)
 
@@ -1319,11 +1943,17 @@ def write_mssql_install(
             permission_step.sql.append(f"{permission}\nGO\n")
         nodes.append(permission_step)
 
-    has_fulltext_index = any(node.phase == "fulltext" for node in nodes)
+    has_fulltext_index = any(
+        full_text_phase(statement.GetType().Name) == 2
+        for node in nodes
+        for batch in node.batches
+        for statement in batch.ast.Statements
+    )
     phase_order = {
         "main": 0,
         "fulltext": 0,
         "keys": 1,
+        "defer": 1,
         "triggers": 2,
         "properties": 3,
         "security": 4,
@@ -1356,6 +1986,8 @@ def write_mssql_install(
         for node in file_group:
             if node.phase == "main":
                 path = node.path
+            elif node.phase == "defer":
+                path = f"{node.path}.defer"
             else:
                 base, _ = posixpath.splitext(node.path)
                 path = f"{base}.{node.phase}.sql"

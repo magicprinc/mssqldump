@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from mssqldump import common
+from mssqldump.errors import MssqlDumpError
 from mssqldump.install import (
     convert_to_mssql_scoped_permission,
     is_mssql_trigger_order_call,
@@ -311,11 +312,14 @@ class TestLiveInstallPackage:
         order = result.ordered
         child = next(item for item in order if item.endswith("dbo.Child.sql#main"))
         link = next(item for item in order if item.endswith("dbo.Link.sql#main"))
-        child_key = next(item for item in order if item.endswith("dbo.Child.sql#keys"))
-        link_key = next(item for item in order if item.endswith("dbo.Link.sql#keys"))
+        child_key = next(item for item in order if item.endswith("dbo.Child.sql#defer"))
+        link_key = next(item for item in order if item.endswith("dbo.Link.sql#defer"))
         assert order.index(link_key) > order.index(child)
         assert order.index(child_key) > order.index(link)
         install = Path(result.install_path).read_text(encoding="utf-8")
+        assert ':r "table/dbo.Child.sql.defer"' in install
+        assert ':r "table/dbo.Link.sql.defer"' in install
+        assert ".keys.sql" not in install
         assert re.search(r"(?:BEGIN|COMMIT) TRANSACTION;", install) is None
         assert install.index("fulltext/ChildIndex.fulltext.sql") > install.index(
             "fulltext/Catalog.sql",
@@ -324,13 +328,23 @@ class TestLiveInstallPackage:
     def test_reports_parser_errors_and_includes_original_sql(self, tmp_path: Path) -> None:
         objects: list[SourceObject] = []
         dump = tmp_path / "invalid-definition"
-        invalid = "CREATE TABLE [dbo].[Broken] ([Id] int;"
-        file = add_test_source_object(objects, dump, "table/dbo.Broken.sql", invalid)
+        invalid = "CREATE VIEW [dbo].[Broken] AS SELECT FROM;"
+        file = add_test_source_object(objects, dump, "view/dbo.Broken.View.sql", invalid)
         plan = write_test_install(objects, dump, source_database="SourceSample")
         assert plan.warning_count > 0
         assert any("ScriptDom error" in issue for _, issues in plan.warnings for issue in issues)
         assert file.read_text(encoding="utf-8") == invalid
-        assert "table/dbo.Broken.sql" in Path(plan.install_path).read_text(encoding="utf-8")
+        assert "view/dbo.Broken.View.sql" in Path(plan.install_path).read_text(encoding="utf-8")
+
+    def test_rejects_unparseable_table_sql_before_publishing(self, tmp_path: Path) -> None:
+        objects: list[SourceObject] = []
+        dump = tmp_path / "invalid-table"
+        add_test_source_object(
+            objects, dump, "table/dbo.Broken.Table.sql", "CREATE TABLE [dbo].[Broken] ([Id] int;"
+        )
+        with pytest.raises(MssqlDumpError, match="table SQL must be parseable"):
+            write_test_install(objects, dump, source_database="SourceSample")
+        assert not (dump / "Install.sql").exists()
 
     def test_keeps_companion_sql_beside_object_in_dependency_order(self, tmp_path: Path) -> None:
         objects: list[SourceObject] = []
@@ -374,12 +388,12 @@ class TestLiveInstallPackage:
             ':r "table/dbo.Child.Table.sql"',
             ':r "view/dbo.Lookup.View.sql"',
             ':r "sp/dbo.ReadLookup.StoredProcedure.sql"',
-            ':r "table/dbo.Child.Table.keys.sql"',
+            ':r "table/dbo.Child.Table.sql.defer"',
             ':r "view/dbo.Lookup.View.properties.sql"',
             ':r "sp/dbo.ReadLookup.StoredProcedure.security.sql"',
         ]
         assert includes == expected
-        assert "FOREIGN KEY" in (dump / "table/dbo.Child.Table.keys.sql").read_text(
+        assert "FOREIGN KEY" in (dump / "table/dbo.Child.Table.sql.defer").read_text(
             encoding="utf-8"
         )
         assert "sp_addextendedproperty" in (dump / "view/dbo.Lookup.View.properties.sql").read_text(
@@ -515,7 +529,7 @@ class TestLiveInstallPackage:
         objects: list[SourceObject] = []
         dump = tmp_path / "enable-trigger-order"
         table_path = "table/dbo.Items.Table.sql"
-        trigger_path = "table/dbo.Items.Table.triggers.sql"
+        trigger_path = "table/dbo.Items.Table.sql.defer"
         add_test_source_object(
             objects,
             dump,
@@ -560,23 +574,10 @@ class TestLiveInstallPackage:
             "view/dbo.ItemReport.View.sql",
             "CREATE VIEW dbo.ItemReport AS SELECT Id FROM dbo.Items;",
         )
-        write_test_install(objects, dump, source_database="Fixture")
-        main = (dump / "table/dbo.Items.Table.sql").read_text(encoding="utf-8")
-        late = (dump / "table/dbo.Items.Table.triggers.sql").read_text(encoding="utf-8")
-        assert "CREATE TRIGGER dbo.TrReport" in late
-        combined = main + "\n" + late
-        assert re.findall(r"(?m)^(CREATE|DISABLE|ENABLE) TRIGGER dbo\.TrItems", combined) == [
-            "CREATE",
-            "DISABLE",
-            "DISABLE",
-            "ENABLE",
-        ]
-        write_test_install(
-            objects, dump.parent / "mixed-trigger-order-again", source_database="Fixture"
-        )
-        again = dump.parent / "mixed-trigger-order-again"
-        assert (again / "table/dbo.Items.Table.sql").read_text(encoding="utf-8") == main
-        assert (again / "table/dbo.Items.Table.triggers.sql").read_text(encoding="utf-8") == late
+        with pytest.raises(MssqlDumpError, match="Mixed table batch"):
+            write_test_install(objects, dump, source_database="Fixture")
+        assert not (dump / "Install.sql").exists()
+        assert not (dump / "table/dbo.Items.Table.sql").exists()
 
     @pytest.mark.parametrize(
         ("from_clause", "expected"),
@@ -691,7 +692,7 @@ class TestLiveInstallPackage:
             "@stmttype=N'INSERT';\nGO\n",
         )
         result = write_test_install(objects, dump, source_database="Fixture")
-        trigger_sql = (dump / "table/dbo.Items.Table.triggers.sql").read_text(encoding="utf-8")
+        trigger_sql = (dump / "table/dbo.Items.Table.sql.defer").read_text(encoding="utf-8")
         assert re.search(
             r"(?is)CREATE TRIGGER dbo\.TrFirst\b.*sp_settriggerorder @triggername=N'\[dbo\]\.\[TrFirst\]'",
             trigger_sql,
@@ -705,9 +706,9 @@ class TestLiveInstallPackage:
         write_test_install(
             objects, dump.parent / "smo-trigger-order-again", source_database="Fixture"
         )
-        assert (
-            dump.parent / "smo-trigger-order-again/table/dbo.Items.Table.triggers.sql"
-        ).read_text(encoding="utf-8") == trigger_sql
+        assert (dump.parent / "smo-trigger-order-again/table/dbo.Items.Table.sql.defer").read_text(
+            encoding="utf-8"
+        ) == trigger_sql
 
     def test_runs_legacy_smo_bindings_after_table_rule_and_default(self, tmp_path: Path) -> None:
         objects: list[SourceObject] = []
@@ -729,7 +730,7 @@ class TestLiveInstallPackage:
         )
         result = write_test_install(objects, dump, source_database="Fixture")
         manifest = Path(result.install_path).read_text(encoding="utf-8").splitlines()
-        bindings = "table/dbo.Items.Table.properties.sql"
+        bindings = "table/dbo.Items.Table.sql.defer"
         binding_position = manifest.index(f':r "{bindings}"')
         for declaration in (table, rule, default):
             assert manifest.index(f':r "{declaration}"') < binding_position
@@ -836,3 +837,349 @@ def _scriptdom_ordinal():
     from System import StringComparer
 
     return StringComparer.Ordinal
+
+
+class TestTableDeferLayout:
+    def test_table_comments_and_checks_stay_in_main_file(self, tmp_path: Path) -> None:
+        objects: list[SourceObject] = []
+        dump = tmp_path / "table-main"
+        table = add_test_source_object(
+            objects,
+            dump,
+            "table/dbo.Items.Table.sql",
+            "CREATE TABLE dbo.Items (Id int NOT NULL);\nGO\n"
+            "ALTER TABLE dbo.Items WITH CHECK ADD CONSTRAINT CK_Items CHECK (Id > 0);\nGO\n"
+            "ALTER TABLE dbo.Items CHECK CONSTRAINT CK_Items;\nGO\n"
+            "EXEC sys.sp_addextendedproperty @name=N'MS_Description', @value=N'Items', "
+            "@level0type=N'SCHEMA', @level0name=N'dbo', @level1type=N'TABLE', @level1name=N'Items';\nGO\n"
+            "EXEC sys.sp_addextendedproperty @name=N'MS_Description', @value=N'Id', "
+            "@level0type=N'SCHEMA', @level0name=N'dbo', @level1type=N'TABLE', @level1name=N'Items', "
+            "@level2type=N'COLUMN', @level2name=N'Id';\nGO\n",
+        )
+        result = write_test_install(objects, dump, source_database="Fixture")
+        sql = table.read_text(encoding="utf-8")
+        assert "CHECK CONSTRAINT CK_Items" in sql
+        assert "sp_addextendedproperty" in sql
+        assert not (dump / "table/dbo.Items.Table.keys.sql").exists()
+        assert not (dump / "table/dbo.Items.Table.properties.sql").exists()
+        assert not (dump / "table/dbo.Items.Table.sql.defer").exists()
+        install = Path(result.install_path).read_text(encoding="utf-8")
+        assert ':r "table/dbo.Items.Table.sql"' in install
+        assert ".keys.sql" not in install and ".properties.sql" not in install
+
+    def test_table_defer_name_and_property_on_deferred_child(self, tmp_path: Path) -> None:
+        objects: list[SourceObject] = []
+        dump = tmp_path / "table-defer"
+        add_test_source_object(
+            objects,
+            dump,
+            "table/dbo.Parent.Table.sql",
+            "CREATE TABLE dbo.Parent (Id int NOT NULL);",
+        )
+        add_test_source_object(
+            objects,
+            dump,
+            "table/dbo.Child.Table.sql",
+            "CREATE TABLE dbo.Child (Id int NOT NULL, ParentId int NULL);\nGO\n"
+            "ALTER TABLE dbo.Child WITH CHECK ADD CONSTRAINT FK_Child_Parent FOREIGN KEY "
+            "(ParentId) REFERENCES dbo.Parent (Id);\nGO\n"
+            "ALTER TABLE dbo.Child CHECK CONSTRAINT FK_Child_Parent;\nGO\n"
+            "EXEC sys.sp_addextendedproperty @name=N'MS_Description', @value=N'FK', "
+            "@level0type=N'SCHEMA', @level0name=N'dbo', @level1type=N'TABLE', @level1name=N'Child', "
+            "@level2type=N'CONSTRAINT', @level2name=N'FK_Child_Parent';\nGO\n",
+        )
+        result = write_test_install(objects, dump, source_database="Fixture")
+        main = (dump / "table/dbo.Child.Table.sql").read_text(encoding="utf-8")
+        defer = (dump / "table/dbo.Child.Table.sql.defer").read_text(encoding="utf-8")
+        assert "FOREIGN KEY" not in main
+        assert "sp_addextendedproperty" not in main
+        assert defer.index("FOREIGN KEY") < defer.index("sp_addextendedproperty")
+        assert "CHECK CONSTRAINT FK_Child_Parent" in defer
+        assert result.ordered.index("table/dbo.Child.Table.sql#main") < result.ordered.index(
+            "table/dbo.Child.Table.sql#defer",
+        )
+        install = Path(result.install_path).read_text(encoding="utf-8")
+        assert ':r "table/dbo.Child.Table.sql.defer"' in install
+        assert ".keys.sql" not in install
+
+    def test_all_constraint_considers_only_eligible_check_and_fk(self, tmp_path: Path) -> None:
+        objects: list[SourceObject] = []
+        dump = tmp_path / "all-fk"
+        add_test_source_object(
+            objects,
+            dump,
+            "table/dbo.Parent.Table.sql",
+            "CREATE TABLE dbo.Parent (Id int NOT NULL);",
+        )
+        add_test_source_object(
+            objects,
+            dump,
+            "table/dbo.Child.Table.sql",
+            "CREATE TABLE dbo.Child (Id int NOT NULL CONSTRAINT PK_Child PRIMARY KEY, ParentId int NULL);\nGO\n"
+            "ALTER TABLE dbo.Child WITH CHECK ADD CONSTRAINT FK_Child_Parent FOREIGN KEY "
+            "(ParentId) REFERENCES dbo.Parent (Id);\nGO\n"
+            "ALTER TABLE dbo.Child NOCHECK CONSTRAINT ALL;\nGO\n",
+        )
+        write_test_install(objects, dump, source_database="Fixture")
+        defer = (dump / "table/dbo.Child.Table.sql.defer").read_text(encoding="utf-8")
+        assert "NOCHECK CONSTRAINT ALL" in defer
+        assert "NOCHECK CONSTRAINT ALL" not in (dump / "table/dbo.Child.Table.sql").read_text(
+            encoding="utf-8"
+        )
+
+    def test_all_constraint_spanning_check_and_fk_fails_closed(self, tmp_path: Path) -> None:
+        objects: list[SourceObject] = []
+        dump = tmp_path / "all-mixed"
+        add_test_source_object(
+            objects,
+            dump,
+            "table/dbo.Parent.Table.sql",
+            "CREATE TABLE dbo.Parent (Id int NOT NULL);",
+        )
+        add_test_source_object(
+            objects,
+            dump,
+            "table/dbo.Child.Table.sql",
+            "CREATE TABLE dbo.Child (Id int NOT NULL CONSTRAINT PK_Child PRIMARY KEY, ParentId int NULL);\nGO\n"
+            "ALTER TABLE dbo.Child WITH CHECK ADD CONSTRAINT CK_Child CHECK (Id > 0);\nGO\n"
+            "ALTER TABLE dbo.Child WITH CHECK ADD CONSTRAINT FK_Child_Parent FOREIGN KEY "
+            "(ParentId) REFERENCES dbo.Parent (Id);\nGO\n"
+            "ALTER TABLE dbo.Child CHECK CONSTRAINT ALL;\nGO\n",
+        )
+        with pytest.raises(MssqlDumpError, match="span both main and deferred"):
+            write_test_install(objects, dump, source_database="Fixture")
+        assert not (dump / "Install.sql").exists()
+
+    def test_mixed_table_batches_fail_closed(self, tmp_path: Path) -> None:
+        cases = [
+            (
+                "check-fk",
+                "CREATE TABLE dbo.Parent (Id int NOT NULL);",
+                "CREATE TABLE dbo.Child (Id int NOT NULL, ParentId int NULL);\nGO\n"
+                "ALTER TABLE dbo.Child WITH CHECK ADD CONSTRAINT CK_Child CHECK (Id > 0);\n"
+                "ALTER TABLE dbo.Child WITH CHECK ADD CONSTRAINT FK_Child_Parent FOREIGN KEY "
+                "(ParentId) REFERENCES dbo.Parent (Id);\nGO\n",
+            ),
+            (
+                "comment-fk",
+                "CREATE TABLE dbo.Parent (Id int NOT NULL);",
+                "CREATE TABLE dbo.Child (Id int NOT NULL, ParentId int NULL);\nGO\n"
+                "ALTER TABLE dbo.Child WITH CHECK ADD CONSTRAINT FK_Child_Parent FOREIGN KEY "
+                "(ParentId) REFERENCES dbo.Parent (Id);\n"
+                "EXEC sys.sp_addextendedproperty @name=N'MS_Description', @value=N'Child', "
+                "@level0type=N'SCHEMA', @level0name=N'dbo', @level1type=N'TABLE', @level1name=N'Child';\nGO\n",
+            ),
+            (
+                "column-fk",
+                "CREATE TABLE dbo.Parent (Id int NOT NULL);",
+                "CREATE TABLE dbo.Child (Id int NOT NULL);\nGO\n"
+                "ALTER TABLE dbo.Child ADD ParentId int NULL;\n"
+                "ALTER TABLE dbo.Child WITH CHECK ADD CONSTRAINT FK_Child_Parent FOREIGN KEY "
+                "(ParentId) REFERENCES dbo.Parent (Id);\nGO\n",
+            ),
+            (
+                "security-local",
+                "",
+                "CREATE TABLE dbo.Child (Id int NOT NULL);\nGO\n"
+                "GRANT SELECT ON dbo.Child TO public;\n"
+                "ALTER TABLE dbo.Child SET (LOCK_ESCALATION = TABLE);\nGO\n",
+            ),
+        ]
+        for name, parent_sql, child_sql in cases:
+            objects: list[SourceObject] = []
+            dump = tmp_path / name
+            if parent_sql:
+                add_test_source_object(objects, dump, "table/dbo.Parent.Table.sql", parent_sql)
+            add_test_source_object(objects, dump, "table/dbo.Child.Table.sql", child_sql)
+            with pytest.raises(MssqlDumpError, match="Mixed table batch"):
+                write_test_install(objects, dump, source_database="Fixture")
+            assert not (dump / "Install.sql").exists()
+
+    def test_inline_cross_table_fk_in_create_table_fails_closed(self, tmp_path: Path) -> None:
+        objects: list[SourceObject] = []
+        dump = tmp_path / "inline-fk"
+        add_test_source_object(
+            objects,
+            dump,
+            "table/dbo.Parent.Table.sql",
+            "CREATE TABLE dbo.Parent (Id int NOT NULL);",
+        )
+        add_test_source_object(
+            objects,
+            dump,
+            "table/dbo.Child.Table.sql",
+            "CREATE TABLE dbo.Child (Id int NOT NULL, ParentId int NULL, "
+            "CONSTRAINT FK_Child FOREIGN KEY (ParentId) REFERENCES dbo.Parent (Id));",
+        )
+        with pytest.raises(MssqlDumpError, match="inline cross-table foreign key"):
+            write_test_install(objects, dump, source_database="Fixture")
+        assert not (dump / "Install.sql").exists()
+
+    def test_udf_check_goes_to_defer_and_check_all_follows(self, tmp_path: Path) -> None:
+        objects: list[SourceObject] = []
+        dump = tmp_path / "udf-check"
+        add_test_source_object(
+            objects,
+            dump,
+            "table/dbo.Items.Table.sql",
+            "CREATE TABLE dbo.Items (Id int NOT NULL);\nGO\n"
+            "ALTER TABLE dbo.Items WITH CHECK ADD CONSTRAINT CK_Items CHECK (dbo.ItemAllowed(Id) > 0);\nGO\n"
+            "ALTER TABLE dbo.Items NOCHECK CONSTRAINT ALL;\nGO\n",
+        )
+        write_test_install(objects, dump, source_database="Fixture")
+        defer = (dump / "table/dbo.Items.Table.sql.defer").read_text(encoding="utf-8")
+        assert "CK_Items" in defer
+        assert "NOCHECK CONSTRAINT ALL" in defer
+
+    def test_table_fulltext_index_stays_in_main_with_pre_smo_key(self, tmp_path: Path) -> None:
+        objects: list[SourceObject] = []
+        dump = tmp_path / "table-fulltext"
+        add_test_source_object(
+            objects,
+            dump,
+            "table/dbo.Documents.Table.sql",
+            "CREATE TABLE dbo.Documents (Id int NOT NULL CONSTRAINT PK_Documents PRIMARY KEY, "
+            "Body nvarchar(200) NOT NULL);\nGO\n"
+            "CREATE FULLTEXT INDEX ON dbo.Documents (Body LANGUAGE 1033) "
+            "KEY INDEX PK_Documents ON TestCatalog;\nGO\n",
+        )
+        result = write_test_install(objects, dump, source_database="Fixture")
+        main = (dump / "table/dbo.Documents.Table.sql").read_text(encoding="utf-8")
+        assert "CREATE FULLTEXT INDEX" in main
+        assert not (dump / "table/dbo.Documents.Table.fulltext.sql").exists()
+        install = Path(result.install_path).read_text(encoding="utf-8")
+        assert "BEGIN TRANSACTION" not in install
+        assert "COMMIT TRANSACTION" not in install
+
+    def test_table_fulltext_missing_or_late_key_and_alter_fail_closed(self, tmp_path: Path) -> None:
+        for name, sql, pattern in [
+            (
+                "missing-key",
+                "CREATE TABLE dbo.Documents (Id int NOT NULL, Body nvarchar(200) NOT NULL);\nGO\n"
+                "CREATE FULLTEXT INDEX ON dbo.Documents (Body LANGUAGE 1033) "
+                "KEY INDEX PK_Documents ON TestCatalog;\nGO\n",
+                "KEY INDEX",
+            ),
+            (
+                "alter-before-create",
+                "CREATE TABLE dbo.Documents (Id int NOT NULL, Body nvarchar(200) NOT NULL);\nGO\n"
+                "ALTER FULLTEXT INDEX ON dbo.Documents ENABLE;\nGO\n",
+                "ALTER FULLTEXT INDEX",
+            ),
+        ]:
+            objects: list[SourceObject] = []
+            dump = tmp_path / name
+            add_test_source_object(objects, dump, "table/dbo.Documents.Table.sql", sql)
+            with pytest.raises(MssqlDumpError, match=pattern):
+                write_test_install(objects, dump, source_database="Fixture")
+            assert not (dump / "Install.sql").exists()
+
+    def test_table_security_stays_last_and_warning_ids_use_defer(self, tmp_path: Path) -> None:
+        objects: list[SourceObject] = []
+        dump = tmp_path / "security-defer"
+        add_test_source_object(
+            objects,
+            dump,
+            "table/dbo.Parent.Table.sql",
+            "CREATE TABLE dbo.Parent (Id int NOT NULL);",
+        )
+        add_test_source_object(
+            objects,
+            dump,
+            "table/dbo.Child.Table.sql",
+            "CREATE TABLE dbo.Child (Id int NOT NULL, ParentId int NULL);\nGO\n"
+            "ALTER TABLE dbo.Child WITH CHECK ADD CONSTRAINT FK_Child_Parent FOREIGN KEY "
+            "(ParentId) REFERENCES dbo.Parent (Id);\nGO\n"
+            "CREATE TRIGGER dbo.TrChild ON dbo.Child AFTER INSERT AS "
+            "SELECT Id FROM OtherDb.dbo.Unknown;\nGO\n"
+            "GRANT SELECT ON dbo.Child TO public;\nGO\n",
+        )
+        result = write_test_install(objects, dump, source_database="Fixture")
+        install = Path(result.install_path).read_text(encoding="utf-8")
+        assert install.index(':r "table/dbo.Child.Table.sql.defer"') < install.index(
+            ':r "table/dbo.Child.Table.security.sql"',
+        )
+        assert ':r "table/dbo.Child.Table.security.sql"' in install
+        report = Path(result.warnings_report).read_text(encoding="utf-8")
+        assert "table/dbo.Child.Table.sql#defer:" in report
+        assert "#keys" not in report
+        assert "External prerequisite: OtherDb.dbo.Unknown." in report
+        assert result.batch_count == 5
+
+    def test_column_producing_ddl_stays_main_and_requires_earlier_udf(self, tmp_path: Path) -> None:
+        table_sql = (
+            "CREATE TABLE dbo.Items (Id int NOT NULL);\nGO\n"
+            "ALTER TABLE dbo.Items ADD Computed AS (dbo.ItemAllowed(Id)) PERSISTED;\nGO\n"
+        )
+        for name, add_udf_first, should_fail in [
+            ("udf-first", True, False),
+            ("udf-late", False, True),
+        ]:
+            objects: list[SourceObject] = []
+            dump = tmp_path / name
+            if add_udf_first:
+                add_test_source_object(
+                    objects,
+                    dump,
+                    "udf/dbo.ItemAllowed.UserDefinedFunction.sql",
+                    "CREATE FUNCTION dbo.ItemAllowed(@Id int) RETURNS int AS BEGIN RETURN @Id; END;",
+                )
+            add_test_source_object(objects, dump, "table/dbo.Items.Table.sql", table_sql)
+            if not add_udf_first:
+                add_test_source_object(
+                    objects,
+                    dump,
+                    "udf/dbo.ItemAllowed.UserDefinedFunction.sql",
+                    "CREATE FUNCTION dbo.ItemAllowed(@Id int) RETURNS int AS BEGIN RETURN @Id; END;",
+                )
+            if should_fail:
+                with pytest.raises(
+                    MssqlDumpError, match=r"column-producing DDL depends on dbo\.ItemAllowed"
+                ):
+                    write_test_install(objects, dump, source_database="Fixture")
+                assert not (dump / "Install.sql").exists()
+            else:
+                write_test_install(objects, dump, source_database="Fixture")
+                main = (dump / "table/dbo.Items.Table.sql").read_text(encoding="utf-8")
+                assert "Computed AS (dbo.ItemAllowed(Id))" in main
+                assert not (dump / "table/dbo.Items.Table.sql.defer").exists()
+
+    def test_inline_add_column_fk_and_trigger_forms_fail_or_defer_safely(
+        self, tmp_path: Path
+    ) -> None:
+        objects: list[SourceObject] = []
+        dump = tmp_path / "inline-add-column-fk"
+        add_test_source_object(
+            objects,
+            dump,
+            "table/dbo.Parent.Table.sql",
+            "CREATE TABLE dbo.Parent (Id int NOT NULL);",
+        )
+        add_test_source_object(
+            objects,
+            dump,
+            "table/dbo.Child.Table.sql",
+            "CREATE TABLE dbo.Child (Id int NOT NULL);\nGO\n"
+            "ALTER TABLE dbo.Child ADD ParentId int NULL REFERENCES dbo.Parent (Id);\nGO\n",
+        )
+        with pytest.raises(MssqlDumpError, match="Mixed table batch"):
+            write_test_install(objects, dump, source_database="Fixture")
+        assert not (dump / "Install.sql").exists()
+
+        objects = []
+        dump = tmp_path / "trigger-forms"
+        add_test_source_object(
+            objects,
+            dump,
+            "table/dbo.Items.Table.sql",
+            "CREATE TABLE dbo.Items (Id int NOT NULL);\nGO\n"
+            "CREATE TRIGGER dbo.TrItems ON dbo.Items AFTER INSERT AS SELECT 1;\nGO\n"
+            "ALTER TRIGGER dbo.TrItems ON dbo.Items AFTER UPDATE AS SELECT 1;\nGO\n"
+            "CREATE OR ALTER TRIGGER dbo.TrItems2 ON dbo.Items AFTER DELETE AS SELECT 1;\nGO\n",
+        )
+        write_test_install(objects, dump, source_database="Fixture")
+        main = (dump / "table/dbo.Items.Table.sql").read_text(encoding="utf-8")
+        defer = (dump / "table/dbo.Items.Table.sql.defer").read_text(encoding="utf-8")
+        assert "TRIGGER" not in main
+        assert defer.index("CREATE TRIGGER dbo.TrItems") < defer.index("ALTER TRIGGER dbo.TrItems")
+        assert "CREATE OR ALTER TRIGGER dbo.TrItems2" in defer

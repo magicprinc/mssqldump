@@ -492,7 +492,7 @@ REVERT;
         $label = [IO.Path]::GetFileNameWithoutExtension($path)
         $securityArgs.OutputDirectory = Join-Path $testRoot "security-delegated-$label"
         & $path @securityArgs | Out-Null
-        foreach ($file in Get-ChildItem -LiteralPath $securityArgs.OutputDirectory -Filter '*.sql' -File -Recurse) {
+        foreach ($file in Get-ChildItem -LiteralPath $securityArgs.OutputDirectory -File -Recurse | Where-Object { $_.Name -like '*.sql' -or $_.Name -like '*.sql.defer' }) {
             if ([IO.File]::ReadAllText($file.FullName).Contains('ZDelegator', [StringComparison]::Ordinal)) {
                 throw 'Roles exposed the omitted grantor in SQL.'
             }
@@ -926,7 +926,7 @@ WHERE i.object_id IN (OBJECT_ID(N'dbo.GraphAfterAlter'), OBJECT_ID(N'dbo.GraphAf
         }
         Assert-E2EEqual -Expected '3,3' -Actual ($caseWarningCounts -join ',') -Context 'Case sensitivity warnings in both installer reports'
         $paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-        foreach ($file in Get-ChildItem -LiteralPath $caseArgs.OutputDirectory -Recurse -File -Filter '*.sql') {
+        foreach ($file in Get-ChildItem -LiteralPath $caseArgs.OutputDirectory -Recurse -File | Where-Object { $_.Name -like '*.sql' -or $_.Name -like '*.sql.defer' }) {
             $relative = [IO.Path]::GetRelativePath($caseArgs.OutputDirectory, $file.FullName)
             if (-not $paths.Add($relative)) {
                 throw "Case-equivalent SQL include path: $relative"

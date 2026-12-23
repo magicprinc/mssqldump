@@ -1,5 +1,5 @@
 :ON ERROR EXIT
--- Schema only. Included steps: 50. Steps with warnings: 17; see Install.warnings.txt.
+-- Schema only. Included steps: 48. Steps with warnings: 15; see Install.warnings.txt.
 IF @@TRANCOUNT <> 0 THROW 51002, 'Run the memory-optimized installation outside a transaction.', 1;
 SET IMPLICIT_TRANSACTIONS OFF;
 IF ISNULL(USER_NAME(), N'') <> N'dbo' THROW 51001, 'Run as the owner (dbo) of the empty target database.', 1;
@@ -89,17 +89,13 @@ GO
 GO
 :r "security/Database.sql"
 GO
-:r "table/lab.Child.Table.keys.sql"
+:r "table/lab.Child.Table.sql.defer"
 GO
-:r "table/lab.ParcelDocument.Table.keys.sql"
+:r "table/lab.ParcelLegacy.Table.sql.defer"
 GO
-:r "table/lab.Child.Table.triggers.sql"
+:r "table/lab.ParcelRoute.Table.sql.defer"
 GO
-:r "table/lab.ParcelSearch.Table.triggers.sql"
-GO
-:r "table/lab.ParcelCompressed.Table.properties.sql"
-GO
-:r "table/lab.ParcelLegacy.Table.properties.sql"
+:r "table/lab.ParcelSearch.Table.sql.defer"
 GO
 :r "trigger/ParcelDdlDisabled.DatabaseDdlTrigger.sql"
 GO

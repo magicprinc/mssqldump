@@ -37,6 +37,8 @@ ALTER TABLE [lab].[ParcelDocument] ADD  CONSTRAINT [DF_ParcelDocument_Active]  D
 GO
 ALTER TABLE [lab].[ParcelDocument]  WITH CHECK ADD  CONSTRAINT [CK_ParcelDocument_Id] CHECK  (([DocumentId]>(0)))
 GO
+ALTER TABLE [lab].[ParcelDocument] CHECK CONSTRAINT [CK_ParcelDocument_Id]
+GO
 SET ARITHABORT ON
 SET CONCAT_NULL_YIELDS_NULL ON
 SET QUOTED_IDENTIFIER ON

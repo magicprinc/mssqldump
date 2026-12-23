@@ -7,7 +7,3 @@ CREATE TABLE [lab].[ParcelRoute](
 )
 AS EDGE ON [PRIMARY]
 GO
-
-GO
-ALTER TABLE [lab].[ParcelRoute] ADD CONSTRAINT [EC_ParcelRoute] CONNECTION ([lab].[ParcelNode] To [lab].[ParcelNode])
-GO

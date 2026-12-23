@@ -22,6 +22,6 @@ Invoke-Sqlcmd @connection -Database $database -InputFile ./pwsh/tests/Fixture.sq
 ./pwsh/Export-MssqlDump.ps1 -Server $server -Credential $credential -Database $database -OutputDirectory /tmp/mssqldump-fixture -TrustServerCertificate
 ```
 
-Compare the `.sql` files in `/tmp/mssqldump-fixture` with `ExpectedExport/`. Separated foreign keys, triggers, properties, and rights sit beside their parent file. The export also writes a diagnostic report containing the source database name.
+Compare the `.sql` and `.sql.defer` files in `/tmp/mssqldump-fixture` with `ExpectedExport/`. Table comments, local checks and indexes stay in the table SQL file; order-sensitive table dependencies and legacy bindings sit in `table/<object>.Table.sql.defer`. Table permissions keep `.security.sql`, and non-table objects keep their existing companion layout. The export also writes a diagnostic report containing the source database name.
 
 For the full check, run `./pwsh/build.ps1`, then `./pwsh/build.ps1 -Integration -Server $server -Credential $credential -TrustServerCertificate` on this profile. The integration run compares every SQL path and byte and tests both installers. It reports file differences and leaves the reference untouched. For an intentional change, review the new export and update the reference with the changed SQL files.

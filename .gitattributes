@@ -1,6 +1,7 @@
 /pwsh/tests/Fixture.sql text eol=lf
 /pwsh/tests/ProvisionFixture.sql text eol=lf
 /pwsh/tests/ExpectedExport/**/*.sql -text
+/pwsh/tests/ExpectedExport/**/*.sql.defer -text
 /pwsh/bin/mssqldump.cmd text eol=crlf
 /pwsh/bin/mssqldump text eol=lf
 /pwsh/**/*.ps1 text eol=lf

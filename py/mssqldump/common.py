@@ -265,6 +265,16 @@ def get_diagnostic_context(
             if reader.Read():
                 if not reader.IsDBNull(0):
                     context.collation = reader.GetString(0)
+                    from System import StringComparer
+
+                    case_sensitive = any(
+                        token in context.collation.upper() for token in ("_CS", "_BIN")
+                    )
+                    context.identifier_comparer = (
+                        StringComparer.Ordinal
+                        if case_sensitive
+                        else StringComparer.OrdinalIgnoreCase
+                    )
                 context.missing_default_schema = reader.IsDBNull(1)
             reader.NextResult()
             while reader.Read():

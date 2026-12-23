@@ -264,8 +264,8 @@ ALTER TABLE [dbo].[Link] ADD CONSTRAINT [FK_Link_Child] FOREIGN KEY ([ChildId]) 
         $order = @($result.Ordered)
         $child = @($order | Where-Object { $_ -match 'dbo\.Child\.sql#main$' })[0]
         $link = @($order | Where-Object { $_ -match 'dbo\.Link\.sql#main$' })[0]
-        $childKey = @($order | Where-Object { $_ -match 'dbo\.Child\.sql#keys$' })[0]
-        $linkKey = @($order | Where-Object { $_ -match 'dbo\.Link\.sql#keys$' })[0]
+        $childKey = @($order | Where-Object { $_ -match 'dbo\.Child\.sql#defer$' })[0]
+        $linkKey = @($order | Where-Object { $_ -match 'dbo\.Link\.sql#defer$' })[0]
         $child | Should -Not -BeNullOrEmpty
         $link | Should -Not -BeNullOrEmpty
         $childKey | Should -Not -BeNullOrEmpty
@@ -273,20 +273,29 @@ ALTER TABLE [dbo].[Link] ADD CONSTRAINT [FK_Link_Child] FOREIGN KEY ([ChildId]) 
         [array]::IndexOf($order, $linkKey) | Should -BeGreaterThan ([array]::IndexOf($order, $child))
         [array]::IndexOf($order, $childKey) | Should -BeGreaterThan ([array]::IndexOf($order, $link))
         $install = [IO.File]::ReadAllText($result.InstallPath)
+        $install | Should -Match ':r "table/dbo\.Child\.sql\.defer"'
+        $install | Should -Not -Match '\.keys\.sql'
         $install | Should -Not -Match '(?:BEGIN|COMMIT) TRANSACTION;'
         $install.IndexOf('fulltext/ChildIndex.fulltext.sql') | Should -BeGreaterThan $install.IndexOf('fulltext/Catalog.sql')
     }
 
-    It 'reports parser errors and includes the original SQL unchanged' {
+    It 'reports parser errors for non-table SQL and includes the original SQL unchanged' {
         $dump = Join-Path $TestDrive 'invalid-definition'
-        $invalid = 'CREATE TABLE [dbo].[Broken] ([Id] int;'
-        $file = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.Broken.sql' -Sql $invalid
+        $invalid = 'CREATE VIEW [dbo].[Broken] AS SELECT FROM;'
+        $file = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'view/dbo.Broken.View.sql' -Sql $invalid
 
         $plan = Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'SourceSample'
         $plan.WarningCount | Should -BeGreaterThan 0
         (@($plan.Warnings | ForEach-Object { $_.Issues }) -join ' ') | Should -Match 'ScriptDom error'
         [IO.File]::ReadAllText($file) | Should -BeExactly $invalid
-        [IO.File]::ReadAllText($plan.InstallPath) | Should -Match 'table/dbo\.Broken\.sql'
+        [IO.File]::ReadAllText($plan.InstallPath) | Should -Match 'view/dbo\.Broken\.View\.sql'
+    }
+
+    It 'rejects unparseable table SQL before publishing' {
+        $dump = Join-Path $TestDrive 'invalid-table'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.Broken.Table.sql' -Sql 'CREATE TABLE [dbo].[Broken] ([Id] int;'
+        { Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'SourceSample' } | Should -Throw '*table SQL must be parseable*'
+        Test-Path -LiteralPath (Join-Path $dump 'Install.sql') | Should -BeFalse
     }
 
     It 'keeps companion SQL beside its object and includes it in dependency order' {
@@ -317,14 +326,74 @@ GO
             ':r "table/dbo.Child.Table.sql"'
             ':r "view/dbo.Lookup.View.sql"'
             ':r "sp/dbo.ReadLookup.StoredProcedure.sql"'
-            ':r "table/dbo.Child.Table.keys.sql"'
+            ':r "table/dbo.Child.Table.sql.defer"'
             ':r "view/dbo.Lookup.View.properties.sql"'
             ':r "sp/dbo.ReadLookup.StoredProcedure.security.sql"'
         )
         ($includes -join "`n") | Should -BeExactly ($expected -join "`n")
-        [IO.File]::ReadAllText((Join-Path $dump 'table/dbo.Child.Table.keys.sql')) | Should -Match 'FOREIGN KEY'
+        [IO.File]::ReadAllText((Join-Path $dump 'table/dbo.Child.Table.sql.defer')) | Should -Match 'FOREIGN KEY'
         [IO.File]::ReadAllText((Join-Path $dump 'view/dbo.Lookup.View.properties.sql')) | Should -Match 'sp_addextendedproperty'
         [IO.File]::ReadAllText((Join-Path $dump 'sp/dbo.ReadLookup.StoredProcedure.security.sql')) | Should -Match 'GRANT EXECUTE'
+    }
+
+    It 'keeps table comments and checks in main and foreign keys/triggers in sql.defer' {
+        $dump = Join-Path $TestDrive 'table-defer-layout'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.Parent.Table.sql' -Sql 'CREATE TABLE dbo.Parent (Id int NOT NULL);'
+        $child = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.Child.Table.sql' -Sql @'
+CREATE TABLE dbo.Child (Id int NOT NULL, ParentId int NULL);
+GO
+ALTER TABLE dbo.Child WITH CHECK ADD CONSTRAINT CK_Child CHECK (Id > 0);
+GO
+ALTER TABLE dbo.Child CHECK CONSTRAINT CK_Child;
+GO
+ALTER TABLE dbo.Child WITH CHECK ADD CONSTRAINT FK_Child_Parent FOREIGN KEY (ParentId) REFERENCES dbo.Parent (Id);
+GO
+ALTER TABLE dbo.Child CHECK CONSTRAINT FK_Child_Parent;
+GO
+CREATE TRIGGER dbo.TrChild ON dbo.Child AFTER INSERT AS SELECT 1;
+GO
+ENABLE TRIGGER dbo.TrChild ON dbo.Child;
+GO
+EXEC sys.sp_addextendedproperty @name=N'MS_Description', @value=N'Child', @level0type=N'SCHEMA', @level0name=N'dbo', @level1type=N'TABLE', @level1name=N'Child';
+GO
+GRANT SELECT ON dbo.Child TO public;
+GO
+'@
+        $result = Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'Fixture'
+        $main = [IO.File]::ReadAllText($child)
+        $deferPath = "$child.defer"
+        [IO.File]::Exists($deferPath) | Should -BeTrue
+        $defer = [IO.File]::ReadAllText($deferPath)
+        $main | Should -Match 'CK_Child'
+        $main | Should -Match 'sp_addextendedproperty'
+        $main | Should -Not -Match 'FOREIGN KEY|CREATE TRIGGER|ENABLE TRIGGER'
+        $defer | Should -Match 'FOREIGN KEY'
+        $defer | Should -Match 'CREATE TRIGGER'
+        $defer | Should -Match 'ENABLE TRIGGER'
+        $manifest = [IO.File]::ReadAllText($result.InstallPath)
+        $manifest | Should -Match ':r "table/dbo\.Child\.Table\.sql"'
+        $manifest | Should -Match ':r "table/dbo\.Child\.Table\.sql\.defer"'
+        $manifest | Should -Match ':r "table/dbo\.Child\.Table\.security\.sql"'
+        $manifest | Should -Not -Match '\.keys\.sql|\.triggers\.sql|\.properties\.sql'
+        [array]::IndexOf(@($result.Ordered), 'table/dbo.Child.Table.sql#defer') | Should -BeGreaterThan ([array]::IndexOf(@($result.Ordered), 'table/dbo.Child.Table.sql#main'))
+        Test-Path -LiteralPath (Join-Path $dump 'table/dbo.Child.Table.keys.sql') | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $dump 'table/dbo.Child.Table.triggers.sql') | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $dump 'table/dbo.Child.Table.properties.sql') | Should -BeFalse
+    }
+
+    It 'rejects a mixed table batch before publishing files' {
+        $dump = Join-Path $TestDrive 'mixed-table-batch'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.Parent.Table.sql' -Sql 'CREATE TABLE dbo.Parent (Id int NOT NULL);'
+        $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'table/dbo.Child.Table.sql' -Sql @'
+CREATE TABLE dbo.Child (Id int NOT NULL, ParentId int NULL);
+GO
+ALTER TABLE dbo.Child ADD ParentId int NULL;
+ALTER TABLE dbo.Child WITH CHECK ADD CONSTRAINT FK_Child_Parent FOREIGN KEY (ParentId) REFERENCES dbo.Parent (Id);
+GO
+'@
+        { Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'Fixture' } | Should -Throw '*Mixed table batch*'
+        Test-Path -LiteralPath (Join-Path $dump 'Install.sql') | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $dump 'table/dbo.Child.Table.sql') | Should -BeFalse
     }
 
     It 'never overwrites an existing output file or publishes a manifest after a write failure' {
@@ -415,7 +484,7 @@ GO
     It 'creates a table trigger before enabling it in a later batch' {
         $dump = Join-Path $TestDrive 'enable-trigger-order'
         $tablePath = 'table/dbo.Items.Table.sql'
-        $triggerPath = 'table/dbo.Items.Table.triggers.sql'
+        $triggerPath = 'table/dbo.Items.Table.sql.defer'
         $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath $tablePath -Sql @'
 CREATE TABLE dbo.Items (Id int NOT NULL);
 GO
@@ -454,20 +523,9 @@ CREATE TRIGGER dbo.TrReport ON dbo.Items AFTER INSERT AS SELECT Id FROM dbo.Item
 GO
 '@
         $null = Add-TestSourceObject -Objects $script:fixtureObjects -Root $dump -RelativePath 'view/dbo.ItemReport.View.sql' -Sql 'CREATE VIEW dbo.ItemReport AS SELECT Id FROM dbo.Items;'
-        $result = Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'Fixture'
-        $mainPath = Join-Path $dump 'table/dbo.Items.Table.sql'
-        $latePath = Join-Path $dump 'table/dbo.Items.Table.triggers.sql'
-        $main = [IO.File]::ReadAllText($mainPath)
-        $late = [IO.File]::ReadAllText($latePath)
-        $late | Should -Match 'CREATE TRIGGER dbo.TrReport'
-        $sql = $(foreach ($line in (Get-Content -LiteralPath $result.InstallPath)) {
-                if ($line -match '^:r "([^"]+)"$') { [IO.File]::ReadAllText((Join-Path $dump $Matches[1])) }
-            }) -join [char]10
-        $statements = [regex]::Matches($sql, '(?m)^(CREATE|DISABLE|ENABLE) TRIGGER dbo\.TrItems')
-        ($statements | ForEach-Object { $_.Groups[1].Value }) -join ', ' | Should -BeExactly 'CREATE, DISABLE, DISABLE, ENABLE'
-        $null = Write-TestInstall -Objects $script:fixtureObjects -Root "$dump-again" -SourceDatabase 'Fixture'
-        [IO.File]::ReadAllText((Join-Path "$dump-again" 'table/dbo.Items.Table.sql')) | Should -BeExactly $main
-        [IO.File]::ReadAllText((Join-Path "$dump-again" 'table/dbo.Items.Table.triggers.sql')) | Should -BeExactly $late
+        { Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'Fixture' } | Should -Throw '*Mixed table batch*'
+        Test-Path -LiteralPath (Join-Path $dump 'Install.sql') | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $dump 'table/dbo.Items.Table.sql') | Should -BeFalse
     }
 
 
@@ -527,7 +585,7 @@ EXEC sys.sp_settriggerorder @triggername=N'[dbo].[TrLast]', @order=N'Last', @stm
 GO
 '@
         $result = Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'Fixture'
-        $triggerPath = 'table/dbo.Items.Table.triggers.sql'
+        $triggerPath = 'table/dbo.Items.Table.sql.defer'
         $phasePath = Join-Path $dump $triggerPath
         $triggerSql = [IO.File]::ReadAllText($phasePath)
         $triggerSql | Should -Match '(?is)CREATE TRIGGER dbo\.TrFirst\b.*sp_settriggerorder @triggername=N''\[dbo\]\.\[TrFirst\]'''
@@ -556,7 +614,7 @@ GO
 '@
         $result = Write-TestInstall -Objects $script:fixtureObjects -Root $dump -SourceDatabase 'Fixture'
         $manifest = @(Get-Content -LiteralPath $result.InstallPath)
-        $bindings = 'table/dbo.Items.Table.properties.sql'
+        $bindings = 'table/dbo.Items.Table.sql.defer'
         $bindingPosition = [array]::IndexOf($manifest, ":r ""$bindings""")
         $bindingPosition | Should -BeGreaterThan -1
         foreach ($declaration in $table, $rule, $default) {
