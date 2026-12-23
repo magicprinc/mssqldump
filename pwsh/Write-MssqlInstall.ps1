@@ -983,6 +983,75 @@ function Assert-MssqlTablePlan([string]$Rel, $Batches, $Comparer, [string]$Table
     }
 }
 
+function ConvertTo-MssqlJsonString([string]$Value) {
+    $builder = [Text.StringBuilder]::new()
+    $null = $builder.Append('"')
+    foreach ($character in $Value.ToCharArray()) {
+        $code = [int]$character
+        if ($code -eq 34) {
+            $null = $builder.Append('\"')
+        } elseif ($code -eq 92) {
+            $null = $builder.Append('\\')
+        } elseif ($code -eq 8) {
+            $null = $builder.Append('\b')
+        } elseif ($code -eq 9) {
+            $null = $builder.Append('\t')
+        } elseif ($code -eq 10) {
+            $null = $builder.Append('\n')
+        } elseif ($code -eq 12) {
+            $null = $builder.Append('\f')
+        } elseif ($code -eq 13) {
+            $null = $builder.Append('\r')
+        } elseif ($code -lt 32 -or $code -gt 126) {
+            if ($code -le 0xFFFF) {
+                $null = $builder.Append(('\u{0:x4}' -f $code))
+            } else {
+                $value16 = $code - 0x10000
+                $high = 0xD800 + ($value16 -shr 10)
+                $low = 0xDC00 + ($value16 -band 0x3FF)
+                $null = $builder.Append(('\u{0:x4}\u{1:x4}' -f $high, $low))
+            }
+        } else {
+            $null = $builder.Append($character)
+        }
+    }
+    $null = $builder.Append('"')
+    return $builder.ToString()
+}
+
+function Format-MssqlDatabaseSetting($Context) {
+    $collation = if ($Context -and $Context.PSObject.Properties['Collation']) { [string]$Context.Collation } else { '' }
+    $compatibility = $null
+    if ($Context -and $Context.PSObject.Properties['CompatibilityLevel'] -and $null -ne $Context.CompatibilityLevel) {
+        $compatibility = [int]$Context.CompatibilityLevel
+    }
+    $filegroups = @()
+    if ($Context -and $Context.PSObject.Properties['FileGroups'] -and $Context.FileGroups) {
+        $filegroups = @($Context.FileGroups)
+    }
+    $lines = [Collections.Generic.List[string]]::new()
+    $lines.Add('{')
+    $lines.Add('  "collation": ' + (ConvertTo-MssqlJsonString $collation) + ',')
+    $lines.Add('  "compatibility_level": ' + $(if ($null -eq $compatibility) { 'null' } else { [string]$compatibility }) + ',')
+    if (!$filegroups.Count) {
+        $lines.Add('  "filegroups": []')
+    } else {
+        $lines.Add('  "filegroups": [')
+        for ($index = 0; $index -lt $filegroups.Count; $index++) {
+            $filegroup = $filegroups[$index]
+            $name = if ($filegroup.PSObject.Properties['Name']) { [string]$filegroup.Name } else { [string]$filegroup.name }
+            $type = if ($filegroup.PSObject.Properties['Type']) { [string]$filegroup.Type } else { [string]$filegroup.type }
+            $lines.Add('    {')
+            $lines.Add('      "name": ' + (ConvertTo-MssqlJsonString $name) + ',')
+            $lines.Add('      "type": ' + (ConvertTo-MssqlJsonString $type))
+            $lines.Add('    }' + $(if ($index + 1 -lt $filegroups.Count) { ',' } else { '' }))
+        }
+        $lines.Add('  ]')
+    }
+    $lines.Add('}')
+    return ($lines -join "`n") + "`n"
+}
+
 function Write-MssqlInstall {
     [CmdletBinding()]
     param(
@@ -1268,6 +1337,7 @@ function Write-MssqlInstall {
     $warnings = @($ordered | Where-Object { $_.Issues.Count } | Sort-Object Path, Phase)
     $install = Join-Path $root 'Install.sql'
     $report = Join-Path $root $ReportName
+    $settings = Join-Path $root 'database.settings'
     $out = [Collections.Generic.List[string]]::new()
     # Require an owned, empty, non-system target database.
     $out.Add(':ON ERROR EXIT')
@@ -1318,9 +1388,10 @@ function Write-MssqlInstall {
     # Publish deferred batches before their main file and Install.sql last.
     $publishOrder = @($nodes | Sort-Object -Stable { $_.Phase -eq 'main' } | ForEach-Object IncludePath)
     $reportNewLine = [Environment]::NewLine
+    $writes[$settings] = Format-MssqlDatabaseSetting $DiagnosticContext
     $writes[$report] = ($lines -join $reportNewLine) + $reportNewLine
     $writes[$install] = ($out -join "`n") + "`n"
-    foreach ($path in $publishOrder + @($report, $install)) {
+    foreach ($path in $publishOrder + @($settings, $report, $install)) {
         $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
         $stream = [IO.File]::Open($path, [IO.FileMode]::CreateNew)
         try { $stream.Write($enc.GetBytes($writes[$path])) } finally { $stream.Dispose() }

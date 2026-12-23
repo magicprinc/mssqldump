@@ -1695,6 +1695,68 @@ def _validate_table_plan(
                 )
 
 
+def _json_string(value: str) -> str:
+    parts = ['"']
+    for character in value:
+        code = ord(character)
+        if character == '"':
+            parts.append('\\"')
+        elif character == "\\":
+            parts.append("\\\\")
+        elif code == 8:
+            parts.append("\\b")
+        elif code == 9:
+            parts.append("\\t")
+        elif code == 10:
+            parts.append("\\n")
+        elif code == 12:
+            parts.append("\\f")
+        elif code == 13:
+            parts.append("\\r")
+        elif code < 32 or code > 126:
+            if code <= 0xFFFF:
+                parts.append(f"\\u{code:04x}")
+            else:
+                value16 = code - 0x10000
+                high = 0xD800 + (value16 >> 10)
+                low = 0xDC00 + (value16 & 0x3FF)
+                parts.append(f"\\u{high:04x}\\u{low:04x}")
+        else:
+            parts.append(character)
+    parts.append('"')
+    return "".join(parts)
+
+
+def format_database_settings(diagnostic_context: DiagnosticContext | None) -> str:
+    """Format database metadata for database.settings without applying it on restore."""
+    collation = diagnostic_context.collation if diagnostic_context is not None else ""
+    compatibility = (
+        diagnostic_context.compatibility_level if diagnostic_context is not None else None
+    )
+    filegroups = diagnostic_context.filegroups if diagnostic_context is not None else []
+    lines = [
+        "{",
+        f'  "collation": {_json_string(collation)},',
+        f'  "compatibility_level": {"null" if compatibility is None else int(compatibility)},',
+    ]
+    if not filegroups:
+        lines.append('  "filegroups": []')
+    else:
+        lines.append('  "filegroups": [')
+        for index, (name, type_name) in enumerate(filegroups):
+            lines.extend(
+                [
+                    "    {",
+                    f'      "name": {_json_string(str(name))},',
+                    f'      "type": {_json_string(str(type_name))}',
+                    "    }" + ("," if index + 1 < len(filegroups) else ""),
+                ],
+            )
+        lines.append("  ]")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
 def write_mssql_install(
     *,
     dump_path: str | os.PathLike[str],
@@ -2070,6 +2132,7 @@ def write_mssql_install(
     )
     install_path = os.path.join(root, "Install.sql")
     report_path = os.path.join(root, report_name)
+    settings_path = os.path.join(root, "database.settings")
     out: list[str] = [
         ":ON ERROR EXIT",
         f"-- Schema only. Included steps: {len(ordered)}. Steps with warnings: {len(warnings)}; "
@@ -2132,9 +2195,10 @@ def write_mssql_install(
         node.include_path for node in sorted(nodes, key=lambda node: node.phase == "main")
     ]
     report_newline = os.linesep
+    writes[settings_path] = format_database_settings(diagnostic_context)
     writes[report_path] = report_newline.join(report_lines) + report_newline
     writes[install_path] = "\n".join(out) + "\n"
-    for path in [*publish_order, report_path, install_path]:
+    for path in [*publish_order, settings_path, report_path, install_path]:
         parent = os.path.dirname(path)
         if parent:
             os.makedirs(parent, exist_ok=True)

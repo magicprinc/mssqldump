@@ -267,6 +267,8 @@ function Test-MssqlDatabaseFolderName([string]$Name) {
 function Get-MssqlDiagnosticContext($Connection, $DatabaseNameComparer) {
     $context = [pscustomobject]@{
         Collation            = ''
+        CompatibilityLevel   = $null
+        FileGroups           = [Collections.Generic.List[object]]::new()
         ColumnTypes          = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
         DatabaseNameComparer = $DatabaseNameComparer
         MissingDefaultSchema = $false
@@ -276,18 +278,21 @@ function Get-MssqlDiagnosticContext($Connection, $DatabaseNameComparer) {
     try {
         $command.CommandTimeout = 15
         $command.CommandText = @'
-SELECT CONVERT(nvarchar(128), DATABASEPROPERTYEX(DB_NAME(), 'Collation')), SCHEMA_NAME();
+SELECT CONVERT(nvarchar(128), DATABASEPROPERTYEX(DB_NAME(), 'Collation')), SCHEMA_NAME(),
+       (SELECT compatibility_level FROM sys.databases WHERE database_id = DB_ID());
 SELECT s.name, t.name, c.name, TYPE_NAME(c.system_type_id), c.precision, c.scale
 FROM sys.tables AS t
 JOIN sys.schemas AS s ON s.schema_id = t.schema_id
 JOIN sys.columns AS c ON c.object_id = t.object_id
 WHERE t.is_ms_shipped = 0 AND t.is_external = 0;
+SELECT name, type_desc FROM sys.filegroups ORDER BY name COLLATE Latin1_General_100_BIN2;
 '@
         $reader = $command.ExecuteReader()
         try {
             if ($reader.Read()) {
                 if (!$reader.IsDBNull(0)) { $context.Collation = $reader.GetString(0) }
                 $context.MissingDefaultSchema = $reader.IsDBNull(1)
+                if (!$reader.IsDBNull(2)) { $context.CompatibilityLevel = $reader.GetInt32(2) }
             }
             $null = $reader.NextResult()
             while ($reader.Read()) {
@@ -298,6 +303,13 @@ WHERE t.is_ms_shipped = 0 AND t.is_external = 0;
                 }
                 $key = [MssqlInstallAstVisitor]::ColumnKey($reader.GetString(0), $reader.GetString(1), $reader.GetString(2))
                 $context.ColumnTypes.Add($key, $type)
+            }
+            if ($reader.NextResult()) {
+                while ($reader.Read()) {
+                    if (!$reader.IsDBNull(0) -and !$reader.IsDBNull(1)) {
+                        $context.FileGroups.Add([pscustomobject]@{ Name = $reader.GetString(0); Type = $reader.GetString(1) })
+                    }
+                }
             }
         } finally { $reader.Dispose() }
     } catch {

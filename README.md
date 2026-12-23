@@ -79,6 +79,17 @@ Table SQL stays with the table: comments, local check constraints, indexes and F
 
 On success, the exporter returns `Path`, `Install`, and `WarningsReport`. If the command fails, treat any files it left behind as incomplete and retry in a new empty folder.
 
+Each package also contains `database.settings`, a JSON metadata file with the source database `collation`, `compatibility_level`, and `filegroups` (`name` and `type`). It is informational: `Install.sql` does not include or apply these settings during restore.
+
+Validate a package without connecting to SQL Server:
+
+```powershell
+python py/mssqldump validate-package './Orders-schema'
+./pwsh/Test-MssqlDumpPackage.ps1 -Path './Orders-schema'
+```
+
+The validator checks that every `:r` include stays inside the package and exists, every `.sql`/`.sql.defer` file is included exactly once, `database.settings` has the expected shape, and the expanded SQL parses with ScriptDom. It does not apply database settings or deploy anything.
+
 `-Security Roles` includes database roles, nested memberships, and permissions for roles and `public`. Installation issues these permissions as `dbo`. The grantor and future cascading revocations can differ from the source. `-Security Full` also includes database users and preserves the original grantors. Contained SQL users need separate credential provisioning. Use `-Security None` for schema without these database principals and permissions, including when a diagnostic identifies an unsupported delegation or conflicting role permissions.
 
 Keep the whole output folder. `Install.sql` includes the object files by relative path, and `Install.warnings.txt` lists unresolved or external references and parsing warnings.

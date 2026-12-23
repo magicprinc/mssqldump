@@ -44,7 +44,12 @@ python py/mssqldump new-profile
 # Encrypt a password for credentials.json (prompt or argument)
 python py/mssqldump encrypt-password
 python py/mssqldump encrypt-password 'secret'
+
+# Validate package includes, database.settings and SQL syntax without a server
+python py/mssqldump validate-package './Orders-schema'
 ```
+
+Every package includes `database.settings` with source `collation`, `compatibility_level`, and `filegroups` (`name`/`type`). It is metadata only and is not applied by `Install.sql`.
 
 The Python-style long options (`--server`, `--database`, `--output-directory`,
 `--profile`, `--security`, `--trust-server-certificate`, `--all-databases`,

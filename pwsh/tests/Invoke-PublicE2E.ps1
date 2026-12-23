@@ -746,6 +746,10 @@ WHERE i.object_id IN (OBJECT_ID(N'dbo.GraphAfterAlter'), OBJECT_ID(N'dbo.GraphAf
     }
     Test-E2ESecurityExport -ExportArgs $exportArgs
     & $exporter @exportArgs | Out-Null
+    $validator = Join-Path $PSScriptRoot 'Test-MssqlDumpPackage.ps1'
+    $validatorArgs = @{ Path = $exportArgs.OutputDirectory }
+    if ($ModulePath) { $validatorArgs.ModulePath = $ModulePath }
+    $null = & $validator @validatorArgs
     if ($referenceProfile) {
         Assert-SqlExport -Expected (Join-Path $PSScriptRoot 'ExpectedExport') -Actual $exportArgs.OutputDirectory
         Write-Output 'Expected SQL export matches all paths and bytes.'
@@ -765,6 +769,8 @@ WHERE i.object_id IN (OBJECT_ID(N'dbo.GraphAfterAlter'), OBJECT_ID(N'dbo.GraphAf
         $directArgs.TrustServerCertificate = $true
     }
     $directResult = & $directGenerator @directArgs
+    $validatorArgs.Path = $directArgs.OutputDirectory
+    $null = & $validator @validatorArgs
     $dependencyReport = [IO.File]::ReadAllText($directResult.Dependencies)
     $qualifiedParent = "[lab].[ParentNames] -> [$source].[lab].[Parent]"
     if ($directResult.CrossDatabaseReferences -lt 1 -or !$dependencyReport.Contains($qualifiedParent, [StringComparison]::Ordinal)) {

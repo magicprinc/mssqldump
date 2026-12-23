@@ -20,6 +20,8 @@ class DiagnosticContext:
     """Source database metadata used for static diagnostics."""
 
     collation: str = ""
+    compatibility_level: int | None = None
+    filegroups: list[tuple[str, str]] = field(default_factory=list)
     column_types: dict[str, str] = field(default_factory=dict)
     database_name_comparer: Any = None
     identifier_comparer: Any = None

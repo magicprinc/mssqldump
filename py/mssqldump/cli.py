@@ -12,6 +12,7 @@ from mssqldump.errors import MssqlDumpError
 from mssqldump.exporter import ExportSettings, export_batch, export_database
 from mssqldump.models import DirectResult, ExportResult
 from mssqldump.profiles import encrypt_password, new_profile_wizard, profile_path, resolve_profile
+from mssqldump.validator import validate_package
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -123,6 +124,17 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Encrypt a password using the local credentials.json obfuscation key.",
     )
     encrypt.add_argument("password", nargs="?", help="password; prompt when omitted")
+
+    validate = subparsers.add_parser(
+        "validate-package",
+        help="validate a schema package without installing it",
+        description=(
+            "Check Install.sql includes, database.settings, and ScriptDom parsing. "
+            "Does not connect to SQL Server or apply database settings."
+        ),
+    )
+    validate.add_argument("path", help="package directory containing Install.sql")
+    validate.add_argument("-ModulePath", "--module-path", dest="module_path")
 
     return parser
 
@@ -267,6 +279,16 @@ def _run_export(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_validate_package(args: argparse.Namespace) -> int:
+    result = validate_package(args.path, module_path=args.module_path)
+    if result.errors:
+        for error in result.errors:
+            print(error, file=sys.stderr)
+        return 1
+    print(f"Valid package: {result.path} (files={result.files}, includes={result.includes})")
+    return 0
+
+
 def _run_encrypt_password(args: argparse.Namespace) -> int:
     password = args.password
     if password is None:
@@ -339,6 +361,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "install-from-database",
         "new-profile",
         "encrypt-password",
+        "validate-package",
         "-h",
         "--help",
         "--version",
@@ -362,6 +385,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if parsed.command == "encrypt-password":
             return _run_encrypt_password(parsed)
+        if parsed.command == "validate-package":
+            return _run_validate_package(parsed)
     except MssqlDumpError as exc:
         print(str(exc), file=sys.stderr)
         return 1

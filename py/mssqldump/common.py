@@ -374,12 +374,15 @@ def get_diagnostic_context(
         command.CommandTimeout = 15
         command.CommandText = (
             "SELECT CONVERT(nvarchar(128), DATABASEPROPERTYEX(DB_NAME(), 'Collation')), "
-            "SCHEMA_NAME();\n"
+            "SCHEMA_NAME(), (SELECT compatibility_level FROM sys.databases "
+            "WHERE database_id = DB_ID());\n"
             "SELECT s.name, t.name, c.name, TYPE_NAME(c.system_type_id), c.precision, c.scale\n"
             "FROM sys.tables AS t\n"
             "JOIN sys.schemas AS s ON s.schema_id = t.schema_id\n"
             "JOIN sys.columns AS c ON c.object_id = t.object_id\n"
             "WHERE t.is_ms_shipped = 0 AND t.is_external = 0;\n"
+            "SELECT name, type_desc FROM sys.filegroups "
+            "ORDER BY name COLLATE Latin1_General_100_BIN2;\n"
         )
         reader = command.ExecuteReader()
         try:
@@ -397,6 +400,8 @@ def get_diagnostic_context(
                         else StringComparer.OrdinalIgnoreCase
                     )
                 context.missing_default_schema = reader.IsDBNull(1)
+                if not reader.IsDBNull(2):
+                    context.compatibility_level = reader.GetInt32(2)
             reader.NextResult()
             while reader.Read():
                 if reader.IsDBNull(3):
@@ -406,6 +411,10 @@ def get_diagnostic_context(
                     sql_type = f"decimal({reader.GetByte(4)},{reader.GetByte(5)})"
                 key = column_key(reader.GetString(0), reader.GetString(1), reader.GetString(2))
                 context.column_types[key] = sql_type
+            if reader.NextResult():
+                while reader.Read():
+                    if not reader.IsDBNull(0) and not reader.IsDBNull(1):
+                        context.filegroups.append((reader.GetString(0), reader.GetString(1)))
         finally:
             reader.Dispose()
     except Exception:
