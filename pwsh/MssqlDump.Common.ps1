@@ -279,7 +279,7 @@ function Get-MssqlDiagnosticContext($Connection, $DatabaseNameComparer) {
         $command.CommandTimeout = 15
         $command.CommandText = @'
 SELECT CONVERT(nvarchar(128), DATABASEPROPERTYEX(DB_NAME(), 'Collation')), SCHEMA_NAME(),
-       (SELECT compatibility_level FROM sys.databases WHERE database_id = DB_ID());
+       CAST((SELECT compatibility_level FROM sys.databases WHERE database_id = DB_ID()) AS int);
 SELECT s.name, t.name, c.name, TYPE_NAME(c.system_type_id), c.precision, c.scale
 FROM sys.tables AS t
 JOIN sys.schemas AS s ON s.schema_id = t.schema_id
