@@ -826,7 +826,7 @@ function Assert-MssqlTablePlan([string]$Rel, $Batches, $Comparer, [string]$Table
                     if ($name) {
                         $mainChildren.Add([pscustomobject]@{ Kind = 'CONSTRAINT'; Name = $name })
                         if ($constraint.GetType().Name -eq 'UniqueConstraintDefinition') {
-                            $mainIndexEvents.Add([pscustomobject]@{ Batch = $batchIndex; Statement = $statementIndex; Name = $name })
+                            $mainIndexEvents.Add([pscustomobject]@{ Batch = $batchIndex; Statement = $statementIndex; Name = $name; Schema = $TableSchema; Table = $TableName })
                         }
                     }
                 }
@@ -855,7 +855,7 @@ function Assert-MssqlTablePlan([string]$Rel, $Batches, $Comparer, [string]$Table
                         if ($batch.Group -eq 'main') {
                             $mainChildren.Add([pscustomobject]@{ Kind = 'CONSTRAINT'; Name = $name })
                             if ($constraint.GetType().Name -eq 'UniqueConstraintDefinition') {
-                                $mainIndexEvents.Add([pscustomobject]@{ Batch = $batchIndex; Statement = $statementIndex; Name = $name })
+                                $mainIndexEvents.Add([pscustomobject]@{ Batch = $batchIndex; Statement = $statementIndex; Name = $name; Schema = $TableSchema; Table = $TableName })
                             }
                         } else {
                             $deferChildren.Add([pscustomobject]@{ Batch = $batchIndex; Statement = $statementIndex; Kind = 'CONSTRAINT'; Name = $name })

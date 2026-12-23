@@ -1510,6 +1510,13 @@ def _validate_table_plan(
                 on_ids = [identifier.Value for identifier in on_name] if on_name is not None else []
                 on_table = on_ids[-1] if on_ids else table_name
                 on_schema = on_ids[-2] if len(on_ids) > 1 else table_schema
+                if name and (
+                    (table_name and _compare_names(comparer, on_table, table_name) != 0)
+                    or (table_schema and _compare_names(comparer, on_schema, table_schema) != 0)
+                ):
+                    raise MssqlDumpError(
+                        f"Table {table_schema}.{table_name}: index {name} targets another table.",
+                    )
                 if (
                     name
                     and _compare_names(comparer, on_table, table_name) == 0
@@ -1631,6 +1638,12 @@ def _validate_table_plan(
                 or not table_name
                 or _compare_names(comparer, level1_name, table_name) != 0
                 or level2_type not in {"", "COLUMN"}
+                or (
+                    levels.get("@level0type", "").strip().upper() == "SCHEMA"
+                    and table_schema
+                    and "@level0name" in levels
+                    and _compare_names(comparer, levels["@level0name"], table_schema) != 0
+                )
             ):
                 raise MssqlDumpError(
                     f"Table {table_schema}.{table_name}: extended property target is not a "
