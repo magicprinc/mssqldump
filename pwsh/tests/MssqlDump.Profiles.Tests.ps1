@@ -18,6 +18,8 @@ BeforeAll {
     function Get-Secret {
         [CmdletBinding()]
         param([string]$Name, [string]$Vault)
+        $null = $Name
+        $null = $Vault
         throw 'Unexpected real secret access.'
     }
 }
